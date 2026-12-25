@@ -537,7 +537,10 @@ fn print_node(status: &NodeStatus) {
     }
     for (gpu, holder) in status.total.gpus.iter().zip(&status.holders) {
         let health = status.gpu_health.iter().find(|health| health.index == gpu.index);
-        let blocked = health.and_then(|health| health.blocked(holder.as_ref()));
+        let blocked = match health {
+            Some(health) => health.blocked(holder.as_ref()),
+            None => Some("GPU health unavailable".into()),
+        };
         let booked = holder.as_ref().map_or("free".to_string(), |holder| format!("held by {}", holder));
         println!("gpu {:<3} {}, {} MB, {}{}{}", gpu.index, gpu.name, gpu.vram_mb, booked,
                  health.map(|health| health.to_string()).unwrap_or_default(),

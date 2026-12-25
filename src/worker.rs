@@ -128,6 +128,13 @@ impl Worker {
 /// scheduler and other controllers see them, then start it; a card another id holds answers Busy, after
 /// giving back the cards of jobs that already ended
 pub async fn book_and_launch(state: &DaemonState, run_id: String, job: JobSpec, allocation: Allocation) -> Response {
+    if let Some(reason) = state.gpu_launch_blocker(&allocation) {
+        // A repeated launch may be seeing the original job's own processes.
+        return match known(&mut *state.worker.processes.lock().await, run_id, job.id).await {
+            Some(process) => Response::Launched { host_pid: process.handle.host_pid },
+            None => Response::Busy { reason },
+        };
+    }
     let Some(local) = state.local_node() else {
         return state.worker.launch(run_id, job, allocation).await; // nothing here books this machine's cards
     };

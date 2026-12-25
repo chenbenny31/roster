@@ -43,9 +43,22 @@ pub struct GpuHealth {
 pub const BUSY_VRAM_MB: u64 = 1024;
 
 impl GpuHealth {
-    /// Whether processes on the card hold enough VRAM to keep a job off it
+    /// Both jobs and qualification must wait if process usage is unknown.
     pub fn busy(&self) -> bool {
-        self.process_vram_mb.unwrap_or(0) >= BUSY_VRAM_MB
+        self.processes.and(self.process_vram_mb).is_none_or(|mb| mb >= BUSY_VRAM_MB)
+    }
+
+    pub(crate) fn idle_blocker(&self) -> Option<String> {
+        if !self.throttled.is_empty() {
+            return Some(format!("throttled while idle: {}", self.throttled.join(", ")));
+        }
+        if self.busy() {
+            return Some(match self.processes.and(self.process_vram_mb) {
+                Some(mb) => format!("busy outside roster ({} MB)", mb),
+                None => "GPU process usage unavailable".into(),
+            });
+        }
+        None
     }
 
     /// Why a job may not get this card now, given who this daemon booked it for: quarantined; held on its node
@@ -58,18 +71,13 @@ impl GpuHealth {
         if let Some(other) = self.held_by.as_ref().filter(|other| Some(*other) != holder) {
             return Some(format!("held on the node by {}", other));
         }
-        let unbooked = holder.is_none();
-        if unbooked && self.busy() {
-            return Some(format!("busy outside roster ({} MB)", self.process_vram_mb.unwrap_or(0)));
+        if holder.is_some() {
+            return None;
         }
-        if unbooked && !self.throttled.is_empty() {
-            return Some(format!("throttled while idle: {}", self.throttled.join(", ")));
+        if let Some(reason) = self.idle_blocker() {
+            return Some(reason);
         }
-        // a card gets work only after it passed qualification since its node's daemon started
-        if unbooked && self.tested_at.is_none() {
-            return Some("not qualified yet".into());
-        }
-        None
+        self.tested_at.is_none().then(|| "not qualified yet".into())
     }
 }
 
@@ -125,9 +133,9 @@ impl GpuMonitor {
                 health.busy_percent    = device.utilization_rates().ok().map(|rates| rates.gpu);
                 health.throttled       = device.current_throttle_reasons().map(throttle_names).unwrap_or_default();
                 health.processes       = processes.as_ref().map(|list| list.len() as u32);
-                health.process_vram_mb = processes.as_ref().map(|list| list.iter().map(|process| match process.used_gpu_memory {
-                    UsedGpuMemory::Used(bytes) => bytes / 1024 / 1024,
-                    UsedGpuMemory::Unavailable => 0,
+                health.process_vram_mb = processes.as_ref().and_then(|list| list.iter().map(|process| match process.used_gpu_memory {
+                    UsedGpuMemory::Used(bytes) => Some(bytes / 1024 / 1024),
+                    UsedGpuMemory::Unavailable => None,
                 }).sum());
             }
             health
@@ -224,11 +232,11 @@ impl fmt::Display for GpuHealth {
         if !self.throttled.is_empty() {
             write!(f, ", throttled: {}", self.throttled.join(", "))?;
         }
-        let vram = self.process_vram_mb.unwrap_or(0);
-        match self.processes {
-            Some(1) => write!(f, ", 1 process ({} MB)", vram)?,
-            Some(count) if count > 1 => write!(f, ", {} processes ({} MB)", count, vram)?,
-            _ => {}
+        match (self.processes, self.process_vram_mb) {
+            (Some(0), Some(_)) => {}
+            (Some(1), Some(mb)) => write!(f, ", 1 process ({} MB)", mb)?,
+            (Some(count), Some(mb)) => write!(f, ", {} processes ({} MB)", count, mb)?,
+            _ => write!(f, ", process usage unavailable")?,
         }
         Ok(())
     }
@@ -250,7 +258,7 @@ mod tests {
         assert_eq!(full.to_string(), ", 52 C, 41/300 W, 3% busy, 1200 MB used, throttled: thermal, 2 processes (1100 MB)");
 
         let partial = GpuHealth { index: 1, temperature_c: Some(40), ..Default::default() };
-        assert_eq!(partial.to_string(), ", 40 C");
+        assert_eq!(partial.to_string(), ", 40 C, process usage unavailable");
     }
 
     #[test]
@@ -270,11 +278,23 @@ mod tests {
         let hot = GpuHealth { throttled: vec!["thermal".into()], ..Default::default() };
         assert!(hot.blocked(booked).is_none()); // a job running on it heats it up
         assert_eq!(hot.blocked(None).as_deref(), Some("throttled while idle: thermal"));
-        let untested = GpuHealth::default();
+        let untested = GpuHealth { processes: Some(0), process_vram_mb: Some(0), ..Default::default() };
         assert_eq!(untested.blocked(None).as_deref(), Some("not qualified yet"));
         assert!(untested.blocked(booked).is_none()); // a job taken back after a restart keeps its card
-        let tested = GpuHealth { tested_at: Some(Utc::now()), ..Default::default() };
+        let tested = GpuHealth { tested_at: Some(Utc::now()), ..untested };
         assert!(tested.blocked(None).is_none());
+    }
+
+    #[test]
+    fn missing_process_usage_blocks_new_work_but_keeps_the_holder() {
+        let holder = Holder::new("run-1", "train");
+        for (processes, process_vram_mb) in [(None, None), (Some(1), None), (None, Some(0))] {
+            let card = GpuHealth { processes, process_vram_mb, tested_at: Some(Utc::now()),
+                                   used_vram_mb: Some(2048), ..Default::default() };
+            assert!(card.busy());
+            assert_eq!(card.blocked(None).as_deref(), Some("GPU process usage unavailable"));
+            assert!(card.blocked(Some(&holder)).is_none());
+        }
     }
 
     #[test]

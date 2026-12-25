@@ -24,7 +24,7 @@ use crate::paths::db_path;
 use crate::paths::{pid_path, socket_path};
 use crate::resource::discovery::SystemResources;
 use crate::resource::health::{GpuHealth, GpuMonitor};
-use crate::resource::pool::ResourcePool;
+use crate::resource::pool::{Allocation, ResourcePool};
 use crate::scheduler;
 use crate::store::RunStore;
 use crate::worker::Worker;
@@ -72,6 +72,23 @@ impl DaemonState {
     /// None when this daemon places nothing here
     pub fn local_node(&self) -> Option<usize> {
         self.nodes.iter().position(|node| node.ssh.is_none())
+    }
+
+    /// A reservation may be based on an old reading. Recheck only the requested local cards.
+    pub(crate) fn gpu_launch_blocker(&self, allocation: &Allocation) -> Option<String> {
+        for gpu in &allocation.gpus {
+            let Some(card) = self.resources.gpus.iter().find(|card| card.index == gpu.index) else {
+                return Some(format!("GPU {} missing from inventory", gpu.index));
+            };
+            let readings = self.gpu_monitor.read(std::slice::from_ref(card));
+            let Some(health) = readings.first() else {
+                return Some(format!("GPU {} health unavailable", gpu.index));
+            };
+            if let Some(reason) = health.idle_blocker() {
+                return Some(format!("GPU {}: {}", gpu.index, reason));
+            }
+        }
+        None
     }
 
     /// This machine's GPU readings, each naming who holds the card here: what Info reports to controllers

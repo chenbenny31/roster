@@ -133,7 +133,7 @@ async fn check_gpus(state: &Arc<DaemonState>, checks: &mut GpuChecks) {
     let mut to_qualify = Vec::new();
     {
         let mut pools = state.pools.lock().await;
-        let mut requalify = state.requalify.lock().unwrap();
+        let requalify = state.requalify.lock().unwrap();
         for (index, (node, reading)) in state.nodes.iter().zip(readings).enumerate() {
             let pool = &mut pools[index];
             // an offline node gets no work anyway; until a reading arrives, at startup or once it is back,
@@ -145,7 +145,10 @@ async fn check_gpus(state: &Arc<DaemonState>, checks: &mut GpuChecks) {
             for gpu in pool.total.gpus.clone() {
                 let health = reading.iter().find(|health| health.index == gpu.index);
                 let holder = pool.holders[gpu.index as usize].clone();
-                let reason = health.and_then(|health| health.blocked(holder.as_ref()));
+                let reason = match health {
+                    Some(health) => health.blocked(holder.as_ref()),
+                    None => Some("GPU health unavailable".into()),
+                };
                 pool.blocked[gpu.index as usize] = reason.is_some();
 
                 let key = (index, gpu.index);
@@ -170,11 +173,11 @@ async fn check_gpus(state: &Arc<DaemonState>, checks: &mut GpuChecks) {
                 let due = requalify.contains(&key)
                     || health.tested_at.is_none_or(|tested| Utc::now() - tested > checks.qualify_every);
                 let recent = checks.last_qualified.get(&key).is_some_and(|last| last.elapsed() < QUALIFY_SETTLE);
-                let idle = health.held_by.is_none() && !health.busy() && health.throttled.is_empty();
+                let idle = health.held_by.is_none() && health.idle_blocker().is_none();
                 if due && !recent && idle && node.is_online() {
                     let holder = Holder::new(&format!("qualify-{}", uuid::Uuid::new_v4().simple()), &format!("gpu{}", gpu.index));
                     if let Some(allocation) = pool.reserve_card(&holder, gpu.index) {
-                        requalify.remove(&key);
+                        pool.blocked[gpu.index as usize] = true;
                         to_qualify.push((index, gpu, health.quarantined.is_some(), holder, allocation));
                     }
                 }
@@ -183,12 +186,27 @@ async fn check_gpus(state: &Arc<DaemonState>, checks: &mut GpuChecks) {
     } // locks released before launching
 
     for (node, gpu, retest, holder, allocation) in to_qualify {
-        checks.last_qualified.insert((node, gpu.index), Instant::now());
         match start_qualification(state, node, &gpu, retest, &holder, &allocation).await {
-            Some(handle) => checks.qualifying.push(Qualification { node, gpu: gpu.index, holder, handle, started: Instant::now() }),
+            Some(handle) => {
+                state.requalify.lock().unwrap().remove(&(node, gpu.index));
+                checks.last_qualified.insert((node, gpu.index), Instant::now());
+                checks.qualifying.push(Qualification { node, gpu: gpu.index, holder, handle, started: Instant::now() });
+            }
             None => state.pools.lock().await[node].release(&holder),
         }
     }
+}
+
+/// Local launches skip the worker RPC, so check their cards here.
+async fn launch(state: &DaemonState, node: usize, run_id: &str, job: &JobInstance, allocation: &Allocation)
+        -> Result<JobHandle, ExecutorError> {
+    let node = &state.nodes[node];
+    if node.ssh.is_none() {
+        if let Some(reason) = state.gpu_launch_blocker(allocation) {
+            return Err(ExecutorError::Busy(reason));
+        }
+    }
+    node.executor.launch(run_id, job, allocation).await
 }
 
 /// Launch `roster qualify` on the node as `holder`, holding the card; `retest` asks for DCGM's level 2 where installed
@@ -204,7 +222,7 @@ async fn start_qualification(state: &Arc<DaemonState>, node: usize, gpu: &GpuInf
     let job = JobInstance::new(JobSpec { id: holder.job_id.clone(), command, ..Default::default() }, 0);
 
     let name = &state.nodes[node].name;
-    match state.nodes[node].executor.launch(&holder.run_id, &job, allocation).await {
+    match launch(state, node, &holder.run_id, &job, allocation).await {
         Ok(handle) => {
             tracing::info!(node = %name, gpu = gpu.index, retest, run_id = %holder.run_id, "qualifying GPU");
             Some(handle)
@@ -400,7 +418,7 @@ async fn advance_queued(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobE
         let mut executions = Vec::new();
         let mut result = Ok(());
         for (node, allocation) in task.placement {
-            let launched = state.nodes[node].executor.launch(&task.run_id, &task.job_instance, &allocation).await;
+            let launched = launch(state, node, &task.run_id, &task.job_instance, &allocation).await;
             let handle = match launched {
                 Ok(handle) => Some(handle),
                 Err(error) => { result = Err(error); None }
