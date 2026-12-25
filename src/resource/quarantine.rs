@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::resource::discovery::GpuInfo;
+use crate::resource::qualify::TestResult;
 
 /// Xids that point at the card rather than the job: ECC (48, 63, 64, 92, 94, 95), NVLink (74),
 /// fallen off the bus (79), GSP (119, 120); others such as 13, 31, 43 or 45 usually mean the job crashed
@@ -93,13 +94,19 @@ impl Quarantines {
         self.cards.lock().unwrap().get(&key(gpu)).cloned()
     }
 
-    /// A qualification's result: a pass ends a quarantine, a failure starts one
-    pub fn record_test(&self, gpu: &GpuInfo, passed: bool, reason: String) {
-        if passed {
-            tracing::info!(gpu = gpu.index, uuid = %gpu.uuid, %reason, "GPU qualified");
-            self.handle(gpu, CardEvent::Cleared);
-        } else {
-            self.handle(gpu, CardEvent::TestFailed(reason));
+    /// An unknown result invalidates a previous pass without changing the saved quarantine.
+    pub fn record_test(&self, gpu: &GpuInfo, result: TestResult) {
+        match result {
+            TestResult::Passed(reason) => {
+                tracing::info!(gpu = gpu.index, uuid = %gpu.uuid, %reason, "GPU qualified");
+                self.handle(gpu, CardEvent::Cleared);
+            }
+            TestResult::Failed(reason) => self.handle(gpu, CardEvent::TestFailed(reason)),
+            TestResult::Unknown(reason) => {
+                self.tested.lock().unwrap().remove(&key(gpu));
+                tracing::warn!(gpu = gpu.index, uuid = %gpu.uuid, %reason, "GPU qualification result unknown");
+                return;
+            }
         }
         self.tested.lock().unwrap().insert(key(gpu), Utc::now());
     }
@@ -149,15 +156,33 @@ mod tests {
         let path = std::env::temp_dir().join(format!("roster-quarantine-{}.json", uuid::Uuid::new_v4()));
         let quarantines = Quarantines::load(path.clone());
         let gpu = card(0, "GPU-aaaa");
-        quarantines.record_test(&gpu, false, "kernel test: 3 of 4096 hash chains wrong".into());
+        quarantines.record_test(&gpu, TestResult::Failed("kernel test: 3 of 4096 hash chains wrong".into()));
         assert_eq!(quarantines.get(&gpu).unwrap().reason, "qualification failed: kernel test: 3 of 4096 hash chains wrong");
         assert!(quarantines.tested_at(&gpu).is_some());
 
-        quarantines.record_test(&gpu, true, "kernel test passed".into());
+        quarantines.record_test(&gpu, TestResult::Passed("kernel test passed".into()));
         assert!(quarantines.get(&gpu).is_none());
         quarantines.handle(&gpu, CardEvent::Xid(79));
         assert!(quarantines.tested_at(&gpu).is_none()); // tested again after the new fault
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn unknown_result_revokes_a_pass_and_preserves_a_fault() {
+        let path = std::env::temp_dir().join(format!("roster-quarantine-{}.json", uuid::Uuid::new_v4()));
+        let quarantines = Quarantines::load(path.clone());
+        let gpu = card(0, "GPU-aaaa");
+        quarantines.record_test(&gpu, TestResult::Passed("ok".into()));
+        assert!(quarantines.tested_at(&gpu).is_some());
+        quarantines.record_test(&gpu, TestResult::Unknown("skipped".into()));
+        assert!(quarantines.tested_at(&gpu).is_none());
+        assert!(quarantines.get(&gpu).is_none());
+
+        quarantines.handle(&gpu, CardEvent::Xid(48));
+        quarantines.record_test(&gpu, TestResult::Unknown("no report".into()));
+        assert!(quarantines.tested_at(&gpu).is_none());
+        assert_eq!(Quarantines::load(path.clone()).get(&gpu).unwrap().reason, "Xid 48");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

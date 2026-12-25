@@ -16,6 +16,7 @@ use crate::paths::{job_log_path, job_log_relpath};
 use crate::resource::discovery::GpuInfo;
 use crate::resource::placement::place;
 use crate::resource::pool::{Allocation, Holder, ResourcePool};
+use crate::resource::qualify::TestResult;
 use crate::workflow::model::{Execution, JobInstance, JobState};
 use crate::workflow::spec::JobSpec;
 
@@ -244,7 +245,7 @@ async fn finish_qualifications(state: &Arc<DaemonState>, checks: &mut GpuChecks)
             Ok(PollResult::Running) if qualification.started.elapsed() > QUALIFY_TIMEOUT => {
                 let _ = node.executor.cancel(&qualification.handle).await;
                 let reason = format!("no result within {} minutes", QUALIFY_TIMEOUT.as_secs() / 60);
-                let request = Request::GpuQualified { index: qualification.gpu, passed: false, reason };
+                let request = Request::GpuQualified { index: qualification.gpu, result: TestResult::Failed(reason) };
                 if let Err(error) = node.request(request).await {
                     tracing::warn!(node = %node.name, gpu = qualification.gpu, %error, "could not report a timed-out qualification");
                 }

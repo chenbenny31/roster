@@ -254,9 +254,9 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
         Request::Info => handle_info(state).await,
         Request::Nodes => handle_nodes(state).await,
         Request::ClearGpu { node, gpu } => handle_clear_gpu(state, node, gpu).await,
-        Request::GpuQualified { index, passed, reason } => match state.resources.gpus.iter().find(|card| card.index == index) {
+        Request::GpuQualified { index, result } => match state.resources.gpus.iter().find(|card| card.index == index) {
             Some(card) => {
-                state.gpu_monitor.record_test(card, passed, reason);
+                state.gpu_monitor.record_test(card, result);
                 Response::Recorded
             }
             None => Response::Error { message: format!("no GPU {} on this machine", index) },

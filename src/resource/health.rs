@@ -14,6 +14,7 @@ use nvml_wrapper::{bitmasks::event::EventTypes, enums::event::XidError, error::N
 use crate::paths::quarantine_path;
 use crate::resource::discovery::GpuInfo;
 use crate::resource::pool::Holder;
+use crate::resource::qualify::TestResult;
 use crate::resource::quarantine::{CardEvent, Quarantines};
 
 /// One GPU's readings at the moment of asking; a reading the GPU does not report stays None
@@ -148,8 +149,8 @@ impl GpuMonitor {
     }
 
     /// What `roster qualify` reports for one of this machine's cards
-    pub fn record_test(&self, gpu: &GpuInfo, passed: bool, reason: String) {
-        self.quarantines.record_test(gpu, passed, reason);
+    pub fn record_test(&self, gpu: &GpuInfo, result: TestResult) {
+        self.quarantines.record_test(gpu, result);
     }
 }
 
