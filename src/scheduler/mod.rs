@@ -295,7 +295,7 @@ async fn flush_transitions(state: &Arc<DaemonState>,
 }
 
 
-/// Pending/Queued -> Cancelled: a cancelled run's jobs that haven't started hold nothing, so they just end
+/// End cancelled waiting jobs that have no launch outstanding.
 async fn cancel_waiting(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobEvent>) {
     let mut to_write: Vec<(String, String)> = Vec::new();
     {
@@ -310,11 +310,11 @@ async fn cancel_waiting(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobE
     flush_transitions(state, event_sender, &to_write).await;
 }
 
-/// End the run's cancelling jobs that haven't started; returns their ids
+/// Return the ids of jobs that can finish cancellation without a worker reply.
 fn withdraw_cancelled(run: &mut WorkflowRun) -> Vec<String> {
     let mut ended = Vec::new();
     for job in run.jobs.values_mut() {
-        if job.cancelling && matches!(job.state, JobState::Pending | JobState::Queued) {
+        if job.cancelling && !job.launching && matches!(job.state, JobState::Pending | JobState::Queued) {
             job.state    = JobState::Cancelled;
             job.ended_at = Some(Utc::now());
             ended.push(job.job_id.clone());
@@ -435,7 +435,7 @@ async fn advance_queued(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobE
         }
     } // both locks released
 
-    // phase 2: launch async, no lock held
+    // phase 2: claim under the runs lock, then launch without it
     struct LaunchOutcome {
         run_id: String,
         job_id: String,
@@ -446,6 +446,20 @@ async fn advance_queued(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobE
     let mut outcomes: Vec<LaunchOutcome> = Vec::new();
 
     for task in tasks {
+        // Cancellation can arrive while an earlier launch is awaiting a reply.
+        let id = &task.job_instance.job_id;
+        let claimed = state.runs.lock().await.get_mut(&task.run_id)
+            .and_then(|run| run.jobs.get_mut(id))
+            .is_some_and(JobInstance::claim_launch);
+        if !claimed {
+            let holder = Holder::new(&task.run_id, id);
+            let mut pools = state.pools.lock().await;
+            for (node, _) in task.placement {
+                pools[node].release(&holder);
+            }
+            continue;
+        }
+
         let mut executions = Vec::new();
         let mut result = Ok(());
         for (node, allocation) in task.placement {
@@ -483,6 +497,7 @@ async fn advance_queued(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobE
                 None      => { release(&mut pools, &holder, &outcome.executions); continue; }
             };
 
+            job.launching = false;
             match outcome.result {
                 Ok(()) => {
                     // one execution per job for now, its node keeps the log
@@ -709,6 +724,26 @@ mod tests {
         assert_eq!(exit_reason(1, Some(marked)),
                    "exit 1: File \"<string>\", line 1, in <module> | import torch | ModuleNotFoundError: No module named 'torch'");
         assert_eq!(exit_reason(137, None), "exit 137");
+    }
+
+    #[test]
+    fn cancel_blocks_the_next_launch_and_waits_for_the_first() {
+        let spec = crate::workflow::spec::parse("name: r\njobs:\n  - id: first\n    command: 'true'\n  - id: next\n    command: 'true'\n").unwrap();
+        let mut run = WorkflowRun::new("r".into(), 0, spec, 0);
+        for job in run.jobs.values_mut() {
+            assert!(!job.claim_launch());
+            job.state = JobState::Queued;
+        }
+        let first = run.jobs.get_mut("first").unwrap();
+        assert!(first.claim_launch());
+        assert!(!first.claim_launch());
+
+        for job in run.jobs.values_mut() {
+            job.cancelling = true;
+        }
+        assert!(!run.jobs.get_mut("next").unwrap().claim_launch());
+        assert_eq!(withdraw_cancelled(&mut run), ["next"]);
+        assert!(run.jobs["first"].launching);
     }
 
     #[test]

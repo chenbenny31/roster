@@ -205,6 +205,7 @@ pub struct JobInstance {
     pub spec:       JobSpec,
     pub state:      JobState,
     pub executions: Vec<Execution>, // set when Running, taken on release
+    pub launching:  bool, // set from the dispatch claim until the result is applied
     pub cancelling: bool, // set before cancel, prevents non-zero exit -> Failed
     pub started_at: Option<DateTime<Utc>>,
     pub ended_at:   Option<DateTime<Utc>>,
@@ -222,6 +223,7 @@ impl JobInstance {
             spec,
             state:      JobState::Pending,
             executions: Vec::new(),
+            launching:  false,
             cancelling: false,
             started_at: None,
             ended_at:   None,
@@ -230,6 +232,15 @@ impl JobInstance {
             rejected:   Vec::new(),
             reason:     None,
         }
+    }
+
+    /// Called on the live job under the runs lock just before dispatch.
+    pub(crate) fn claim_launch(&mut self) -> bool {
+        if self.state != JobState::Queued || self.cancelling || self.launching {
+            return false;
+        }
+        self.launching = true;
+        true
     }
 
     pub fn rejected_by(&self, node: usize) -> bool {
