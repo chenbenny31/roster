@@ -257,6 +257,7 @@ pub struct WorkflowRun {
     pub spec:          WorkflowSpec,
     pub jobs:          HashMap<String, JobInstance>, // keyed by job_id
     pub created_at:    DateTime<Utc>,
+    pub cancel_saves:  usize, // outstanding cancellation writes block new launches
 }
 
 impl WorkflowRun {
@@ -279,6 +280,7 @@ impl WorkflowRun {
             spec,
             jobs,
             created_at: Utc::now(),
+            cancel_saves: 0,
         }
     }
 

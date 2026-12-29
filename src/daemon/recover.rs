@@ -1,6 +1,5 @@
-//! After a restart the controller takes back the runs that hadn't ended: pending and queued jobs carry on,
-//! running jobs keep what they hold and are polled where they run, and one that can't be found again
-//! ends as Interrupted
+//! On restart, waiting jobs resume unless the run has a saved cancellation.
+//! Running jobs keep their resources while polled. A job that cannot be reattached ends as Interrupted.
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -60,6 +59,14 @@ pub async fn take_back_runs(state: &Arc<DaemonState>) -> anyhow::Result<()> {
             }
         }
         drop(pools);
+        // The cancellation can be newer than the job rows.
+        if saved.cancelled_at.is_some() {
+            for job in run.jobs.values_mut() {
+                if matches!(job.state, JobState::Pending | JobState::Queued) {
+                    job.cancelling = true;
+                }
+            }
+        }
         state.runs.lock().await.insert(saved.run_id.clone(), run);
     }
     Ok(())
@@ -90,4 +97,43 @@ fn restore(job: &mut JobInstance, row: &JobRow) {
 
 fn parse_time(text: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(text).ok().map(|time| time.with_timezone(&Utc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::{client, protocol::{Request, Response}, server};
+    use crate::resource::discovery::SystemResources;
+    use crate::store::RunStore;
+
+    #[tokio::test]
+    async fn cancel_survives_restart_before_the_next_tick() {
+        let path = std::env::temp_dir().join(format!("roster-cancel-{}.db", uuid::Uuid::new_v4()));
+        let resources = SystemResources { cpu_cores: 1, memory_mb: 64, gpus: vec![] };
+        let store = RunStore::open(&path).await.unwrap();
+        let (state, _) = DaemonState::new(resources.clone(), vec![], vec![], store);
+        let spec = crate::workflow::spec::parse("name: t\njobs:\n  - id: train\n    command: 'true'\n  - id: eval\n    command: 'true'\n    depends_on: [train]\n").unwrap();
+        let mut run = WorkflowRun::new("r".into(), 0, spec, 0);
+        run.jobs.get_mut("train").unwrap().state = JobState::Queued;
+        state.store.upsert_run(&run).await.unwrap();
+        state.runs.lock().await.insert("r".into(), run);
+
+        let (socket, peer) = tokio::net::UnixStream::pair().unwrap();
+        let (reply, ()) = tokio::join!(
+            client::exchange(socket, Request::Cancel { run_id: "r".into() }),
+            server::handle_connection(peer, state.clone()),
+        );
+        assert!(matches!(reply.unwrap(), Response::Cancelled { waiting: 2, .. }));
+        drop(state);
+
+        let store = RunStore::open(&path).await.unwrap();
+        let (state, _) = DaemonState::new(resources, vec![], vec![], store);
+        take_back_runs(&state).await.unwrap();
+        let runs = state.runs.lock().await;
+        let jobs = &runs["r"].jobs;
+        assert_eq!(jobs["train"].state, JobState::Queued);
+        assert_eq!(jobs["eval"].state, JobState::Pending);
+        assert!(jobs["train"].cancelling && jobs["eval"].cancelling);
+        std::fs::remove_file(path).unwrap();
+    }
 }

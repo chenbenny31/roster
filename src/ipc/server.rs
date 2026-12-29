@@ -204,16 +204,39 @@ async fn handle_clear_gpu(state: Arc<DaemonState>, node: Option<String>, gpu: u3
     }
 }
 
-/// Mark every job of the run that hasn't ended as cancelling and stop the running ones, all at once since
-/// each stop takes up to 5 s; the scheduler ends the waiting ones, and the running ones once they exit
+/// Save the request before replying or sending stops. The scheduler ends waiting jobs
+/// and releases running jobs when they exit.
 async fn handle_cancel(state: Arc<DaemonState>, run_id: String) -> Response {
     let mut running: Vec<(String, usize, JobHandle)> = Vec::new(); // (job id, node, handle)
     let mut waiting = 0;
     {
         let mut runs = state.runs.lock().await;
         let Some(run) = runs.get_mut(&run_id) else {
-            return Response::Error { message: format!("run '{}' not found or not active", run_id) };
+            drop(runs);
+            // A retry after restart may find only the saved request.
+            return match state.store.cancellation_time(&run_id).await {
+                Ok(Some(_)) => Response::Cancelled { run_id, stopped: 0, waiting: 0, errors: vec![] },
+                Ok(None) => Response::Error { message: format!("run '{}' not found or not active", run_id) },
+                Err(error) => Response::Error { message: format!("could not check cancellation: {}", error) },
+            };
         };
+        if run.jobs.values().all(|job| job.state.is_terminal()) {
+            return Response::Cancelled { run_id, stopped: 0, waiting: 0, errors: vec![] };
+        }
+        run.cancel_saves += 1;
+    }
+
+    // Allow other runs to proceed while SQLite commits.
+    let saved = state.store.record_cancel(&run_id).await;
+    {
+        let mut runs = state.runs.lock().await;
+        let Some(run) = runs.get_mut(&run_id) else {
+            return Response::Error { message: format!("run '{}' left memory during cancellation", run_id) };
+        };
+        run.cancel_saves -= 1;
+        if let Err(error) = saved {
+            return Response::Error { message: format!("could not save cancellation: {}", error) };
+        }
         for job in run.jobs.values_mut().filter(|job| !job.state.is_terminal()) {
             job.cancelling = true;
             if matches!(job.state, JobState::Running) {

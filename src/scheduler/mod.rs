@@ -414,6 +414,9 @@ async fn advance_queued(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobE
         let online: Vec<bool> = state.nodes.iter().map(|node| node.is_online()).collect();
 
         for run in runs.values() {
+            if run.cancel_saves > 0 {
+                continue;
+            }
             for job in run.jobs.values() {
                 // a job cancelled after this tick's cancel_waiting doesn't start; the next tick ends it
                 if !matches!(job.state, JobState::Queued) || job.cancelling {
@@ -449,6 +452,7 @@ async fn advance_queued(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobE
         // Cancellation can arrive while an earlier launch is awaiting a reply.
         let id = &task.job_instance.job_id;
         let claimed = state.runs.lock().await.get_mut(&task.run_id)
+            .filter(|run| run.cancel_saves == 0)
             .and_then(|run| run.jobs.get_mut(id))
             .is_some_and(JobInstance::claim_launch);
         if !claimed {
