@@ -8,10 +8,11 @@ use crate::workflow::model::{derive_run_state, JobInstance, JobState, WorkflowRu
 
 /// A run whose jobs hadn't all ended when the daemon stopped
 pub struct SavedRun {
-    pub run_id:     String,
-    pub created_at: String,
-    pub spec_json:  Option<String>, // None for a run stored before specs were kept
-    pub jobs:       Vec<SavedJob>,
+    pub run_id:       String,
+    pub created_at:   String,
+    pub spec_json:    Option<String>, // None for a run stored before specs were kept
+    pub cancelled_at: Option<String>, // request time, even if jobs are still running
+    pub jobs:         Vec<SavedJob>,
 }
 
 /// A job's last stored state, and where it ran
@@ -100,20 +101,22 @@ impl RunStore {
         .execute(&pool)
         .await?;
 
-        // columns added later: a run's spec, and a running job's node and allocation, so a restarted
-        // controller can take the run back; which nodes turned a job down, or why it failed without running
-        for (table, column) in [("runs", "spec_json"), ("jobs", "node"), ("jobs", "allocation"), ("jobs", "reason")] {
+        // Existing runs start with NULL in the new cancellation column.
+        for (table, column) in [
+            ("runs", "spec_json"), ("runs", "cancelled_at"),
+            ("jobs", "node"), ("jobs", "allocation"), ("jobs", "reason"),
+        ] {
             add_column(&pool, table, column).await?;
         }
 
         Ok(Self { pool })
     }
 
-    /// Save a new submission and all its jobs in one transaction.
+    /// Save a new submission and its jobs atomically. Reject duplicate IDs to preserve prior decisions.
     pub async fn upsert_run(&self, run: &WorkflowRun) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT OR REPLACE INTO runs (run_id, workflow_name, created_at, spec_json)
+            "INSERT INTO runs (run_id, workflow_name, created_at, spec_json)
              VALUES (?, ?, ?, ?)",
         )
         .bind(&run.run_id)
@@ -128,6 +131,31 @@ impl RunStore {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Commit an active run's first cancellation request before stopping jobs or replying.
+    pub async fn record_cancel(&self, run_id: &str) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query(
+            "UPDATE runs SET cancelled_at = COALESCE(cancelled_at, ?) WHERE run_id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+        anyhow::ensure!(result.rows_affected() == 1, "run '{}' not found", run_id);
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Look up a previous request even after the run has left the controller's active set.
+    pub async fn cancellation_time(&self, run_id: &str) -> anyhow::Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT cancelled_at FROM runs WHERE run_id = ? AND cancelled_at IS NOT NULL",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     /// Write or overwrite a job's current state to SQLite; `node` names where it runs, and its allocation
@@ -212,7 +240,7 @@ impl RunStore {
     /// Runs with a job that hasn't ended, for the controller to take back after a restart
     pub async fn unfinished_runs(&self) -> anyhow::Result<Vec<SavedRun>> {
         let runs = sqlx::query(
-            "SELECT run_id, created_at, spec_json FROM runs r
+            "SELECT run_id, created_at, spec_json, cancelled_at FROM runs r
              WHERE EXISTS (SELECT 1 FROM jobs j WHERE j.run_id = r.run_id
                            AND j.state IN ('Pending', 'Queued', 'Running'))
              ORDER BY created_at",
@@ -232,8 +260,9 @@ impl RunStore {
             .await?;
             saved.push(SavedRun {
                 run_id,
-                created_at: run.get("created_at"),
-                spec_json:  run.get("spec_json"),
+                created_at:   run.get("created_at"),
+                spec_json:    run.get("spec_json"),
+                cancelled_at: run.try_get("cancelled_at")?,
                 jobs: jobs.into_iter().map(|row| SavedJob {
                     node:       row.get("node"),
                     allocation: row.get("allocation"),
@@ -461,6 +490,37 @@ mod tests {
         assert!(store.get_run("run-1").await.unwrap().is_none());
         assert!(store.list_jobs("run-1").await.unwrap().is_empty());
         std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn a_cancel_request_survives_restart_and_retries() {
+        let path = std::env::temp_dir().join(format!("roster-store-{}.db", uuid::Uuid::new_v4()));
+        let store = RunStore::open(&path).await.unwrap();
+        let spec = spec::parse("name: t\njobs:\n  - id: train\n    command: 'true'\n").unwrap();
+        let mut run = WorkflowRun::new("r".into(), 0, spec, 0);
+        store.upsert_run(&run).await.unwrap();
+        assert!(store.cancellation_time("r").await.unwrap().is_none());
+        assert!(store.record_cancel("missing").await.is_err());
+
+        store.record_cancel("r").await.unwrap();
+        let first = store.cancellation_time("r").await.unwrap().unwrap();
+        store.pool.close().await;
+
+        let store = RunStore::open(&path).await.unwrap();
+        let saved = store.unfinished_runs().await.unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].cancelled_at.as_ref(), Some(&first));
+        assert_eq!(saved[0].jobs[0].row.state, "Pending");
+
+        store.record_cancel("r").await.unwrap();
+        assert!(store.upsert_run(&run).await.is_err());
+        let job = run.jobs.get_mut("train").unwrap();
+        job.state = JobState::Cancelled;
+        store.upsert_job("r", job, None).await.unwrap();
+        assert!(store.unfinished_runs().await.unwrap().is_empty());
+        assert_eq!(store.cancellation_time("r").await.unwrap(), Some(first));
+        store.pool.close().await;
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[tokio::test]
