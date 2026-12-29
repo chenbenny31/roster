@@ -17,7 +17,7 @@ use crate::resource::discovery::GpuInfo;
 use crate::resource::placement::place;
 use crate::resource::pool::{Allocation, Holder, ResourcePool};
 use crate::resource::qualify::TestResult;
-use crate::workflow::model::{Execution, JobInstance, JobState};
+use crate::workflow::model::{Execution, JobInstance, JobState, WorkflowRun};
 use crate::workflow::spec::JobSpec;
 
 const TICK_MS: u64 = 100;
@@ -266,6 +266,7 @@ async fn finish_qualifications(state: &Arc<DaemonState>, checks: &mut GpuChecks)
 
 /// One scheduler iteration, four pahses in order
 async fn tick(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobEvent>) {
+    cancel_waiting(state, event_sender).await;
     advance_pending(state, event_sender).await;
     cascade_skipped(state, event_sender).await;
     advance_queued(state, event_sender).await;
@@ -293,6 +294,34 @@ async fn flush_transitions(state: &Arc<DaemonState>,
     }
 }
 
+
+/// Pending/Queued -> Cancelled: a cancelled run's jobs that haven't started hold nothing, so they just end
+async fn cancel_waiting(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobEvent>) {
+    let mut to_write: Vec<(String, String)> = Vec::new();
+    {
+        let mut runs = state.runs.lock().await;
+        for run in runs.values_mut() {
+            for job_id in withdraw_cancelled(run) {
+                tracing::info!(run_id = %run.run_id, %job_id, "job -> Cancelled");
+                to_write.push((run.run_id.clone(), job_id));
+            }
+        }
+    }
+    flush_transitions(state, event_sender, &to_write).await;
+}
+
+/// End the run's cancelling jobs that haven't started; returns their ids
+fn withdraw_cancelled(run: &mut WorkflowRun) -> Vec<String> {
+    let mut ended = Vec::new();
+    for job in run.jobs.values_mut() {
+        if job.cancelling && matches!(job.state, JobState::Pending | JobState::Queued) {
+            job.state    = JobState::Cancelled;
+            job.ended_at = Some(Utc::now());
+            ended.push(job.job_id.clone());
+        }
+    }
+    ended
+}
 
 /// Pending -> Queued: transition jobs with succeeded dependencies
 async fn advance_pending(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobEvent>) {
@@ -386,7 +415,8 @@ async fn advance_queued(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobE
 
         for run in runs.values() {
             for job in run.jobs.values() {
-                if !matches!(job.state, JobState::Queued) {
+                // a job cancelled after this tick's cancel_waiting doesn't start; the next tick ends it
+                if !matches!(job.state, JobState::Queued) || job.cancelling {
                     continue;
                 }
                 let usable: Vec<bool> = online.iter().enumerate()
@@ -435,6 +465,7 @@ async fn advance_queued(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobE
     }
 
     let mut to_write: Vec<(String, String)> = Vec::new();
+    let mut to_stop: Vec<(usize, JobHandle)> = Vec::new(); // (node, handle) of jobs cancelled while they launched
 
     // phase 3: apply results under lock
     {
@@ -461,6 +492,11 @@ async fn advance_queued(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobE
                     job.started_at  = Some(Utc::now());
                     job.log_path    = Some(log);
                     tracing::info!(run_id = %outcome.run_id, job_id = %outcome.job_id, "job -> Running");
+                    // cancelled while it launched: it keeps its cards until its processes are gone, then ends Cancelled
+                    if job.cancelling {
+                        to_stop.extend(job.executions.iter()
+                            .filter_map(|execution| execution.handle.clone().map(|handle| (execution.node, handle))));
+                    }
                     to_write.push((outcome.run_id, outcome.job_id));
                 }
                 // the request never left, so the job can wait for another node
@@ -512,6 +548,16 @@ async fn advance_queued(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobE
                 }
             }
         }
+    }
+
+    // outside the locks, on their own tasks: each stop takes up to 5 s
+    for (node, handle) in to_stop {
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(error) = state.nodes[node].executor.cancel(&handle).await {
+                tracing::warn!(node = %state.nodes[node].name, %error, "job cancelled while it launched wasn't stopped; `roster cancel` again stops it");
+            }
+        });
     }
 
     flush_transitions(state, event_sender, &to_write).await;
@@ -663,5 +709,24 @@ mod tests {
         assert_eq!(exit_reason(1, Some(marked)),
                    "exit 1: File \"<string>\", line 1, in <module> | import torch | ModuleNotFoundError: No module named 'torch'");
         assert_eq!(exit_reason(137, None), "exit 137");
+    }
+
+    #[test]
+    fn cancel_ends_only_the_cancelled_jobs_that_have_not_started() {
+        let spec = crate::workflow::spec::parse("name: r\njobs:\n  - id: pending\n    command: 'true'\n  - id: queued\n    command: 'true'\n  - id: running\n    command: 'true'\n  - id: other\n    command: 'true'\n").unwrap();
+        let mut run = WorkflowRun::new("r".into(), 0, spec, 0);
+        for (id, state, cancelling) in [("pending", JobState::Pending, true), ("queued", JobState::Queued, true),
+                                        ("running", JobState::Running, true), ("other", JobState::Queued, false)] {
+            let job = run.jobs.get_mut(id).unwrap();
+            job.state = state;
+            job.cancelling = cancelling;
+        }
+        let mut ended = withdraw_cancelled(&mut run);
+        ended.sort();
+        assert_eq!(ended, ["pending", "queued"]);
+        assert_eq!(run.jobs["pending"].state, JobState::Cancelled);
+        assert_eq!(run.jobs["queued"].state, JobState::Cancelled);
+        assert_eq!(run.jobs["running"].state, JobState::Running); // ends Cancelled once its node reports the exit
+        assert_eq!(run.jobs["other"].state, JobState::Queued);
     }
 }

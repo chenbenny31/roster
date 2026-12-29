@@ -204,6 +204,44 @@ async fn handle_clear_gpu(state: Arc<DaemonState>, node: Option<String>, gpu: u3
     }
 }
 
+/// Mark every job of the run that hasn't ended as cancelling and stop the running ones, all at once since
+/// each stop takes up to 5 s; the scheduler ends the waiting ones, and the running ones once they exit
+async fn handle_cancel(state: Arc<DaemonState>, run_id: String) -> Response {
+    let mut running: Vec<(String, usize, JobHandle)> = Vec::new(); // (job id, node, handle)
+    let mut waiting = 0;
+    {
+        let mut runs = state.runs.lock().await;
+        let Some(run) = runs.get_mut(&run_id) else {
+            return Response::Error { message: format!("run '{}' not found or not active", run_id) };
+        };
+        for job in run.jobs.values_mut().filter(|job| !job.state.is_terminal()) {
+            job.cancelling = true;
+            if matches!(job.state, JobState::Running) {
+                running.extend(job.executions.iter()
+                    .filter_map(|execution| execution.handle.clone().map(|handle| (job.job_id.clone(), execution.node, handle))));
+            } else {
+                waiting += 1;
+            }
+        }
+    }
+
+    let mut stops = tokio::task::JoinSet::new();
+    for (job_id, node, handle) in running {
+        let state = state.clone();
+        stops.spawn(async move { (job_id, node, state.nodes[node].executor.cancel(&handle).await) });
+    }
+    let mut stopped = 0;
+    let mut errors = Vec::new();
+    while let Some(joined) = stops.join_next().await {
+        match joined {
+            Ok((_, _, Ok(()))) => stopped += 1,
+            Ok((job_id, node, Err(error))) => errors.push(format!("{} on {}: {}", job_id, state.nodes[node].name, error)),
+            Err(error) => errors.push(format!("a stop task failed: {}", error)),
+        }
+    }
+    Response::Cancelled { run_id, stopped, waiting, errors }
+}
+
 /// Dispatch a parsed request to appropriate handler
 async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
     match request {
@@ -264,32 +302,6 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
         Request::Poll { run_id, job_id } => state.worker.poll(run_id, job_id).await,
         Request::Kill { run_id, job_id } => state.worker.kill(run_id, job_id).await,
         Request::LogTail { run_id, job_id, bytes } => state.worker.tail(run_id, job_id, bytes).await,
-        Request::Cancel { run_id } => {
-            // collect Running jobs' (node, handle) pairs under lock
-            let handles: Vec<(usize, JobHandle)> = {
-                let mut runs = state.runs.lock().await;
-                match runs.get_mut(&run_id) {
-                    None => return Response::Error { message: format!("run '{}' not found or not active", run_id) },
-                    Some(run) => {
-                        run.jobs.values_mut()
-                            .filter(|job| matches!(job.state, JobState::Running))
-                            .flat_map(|job| {
-                                job.cancelling = true;
-                                job.executions.iter()
-                                    .filter_map(|execution| execution.handle.clone().map(|handle| (execution.node, handle)))
-                                    .collect::<Vec<_>>()
-                            })
-                            .collect()
-                    }
-                }
-            };
-
-            // cancel each running execution outside the lock, through its node's executor
-            for (node, handle) in handles {
-                let _ = state.nodes[node].executor.cancel(&handle).await;
-            }
-
-            Response::Cancelled { run_id }
-        },
+        Request::Cancel { run_id } => handle_cancel(state, run_id).await,
     }
 }

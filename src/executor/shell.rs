@@ -108,12 +108,18 @@ impl Executor for ShellExecutor {
         }
     }
 
-    /// A scope: systemd sends SIGTERM to everything in it and SIGKILL after 5 s;
+    /// A scope: systemd sends SIGTERM to everything in it and SIGKILL after 5 s; systemd-run registers it a few ms
+    /// after the launch returns, so a stop that finds no scope is tried again for 1 s while the job's process lives;
     /// without one: SIGTERM to the process group, SIGKILL after 5 s, pgid == pid
     async fn cancel(&self, handle: &JobHandle) -> Result<(), ExecutorError> {
         if let Some(unit) = handle.scope() {
-            stop_scope(unit).await;
-            return Ok(());
+            for _ in 0..50 {
+                if stop_scope(unit).await || !still_alive(handle.host_pid) {
+                    return Ok(());
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+            return Err(ExecutorError::KillFailed(std::io::Error::other(format!("systemd has no scope {}", unit))));
         }
         let pgid = Pid::from_raw(handle.host_pid as i32);
 
@@ -330,14 +336,20 @@ fn is_executable(path: &Path) -> bool {
 }
 
 /// Stop a job's scope, killing whatever it left running (SIGTERM, SIGKILL after 5 s);
-/// returns once the scope is gone, so its resources can be reused; a scope already gone is fine
-async fn stop_scope(unit: &str) {
-    let _ = tokio::process::Command::new("systemctl")
+/// returns once the scope is gone, so its resources can be reused; false when systemd has no such scope
+async fn stop_scope(unit: &str) -> bool {
+    tokio::process::Command::new("systemctl")
         .args(["--user", "stop", &format!("{}.scope", unit)])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .await;
+        .await
+        .is_ok_and(|status| status.success())
+}
+
+/// A child this daemon started that hasn't exited; false for one started before a restart, which isn't its child
+fn still_alive(host_pid: u32) -> bool {
+    host_pid > 0 && matches!(waitpid(Pid::from_raw(host_pid as i32), Some(WaitPidFlag::WNOHANG)), Ok(WaitStatus::StillAlive))
 }
 
 // tests
@@ -412,6 +424,16 @@ mod tests {
 
         let result = executor.poll(&handle).await.unwrap();
         assert!(matches!(result, PollResult::Exited { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_scope_systemd_never_registered_is_not_reported_stopped_while_its_process_lives() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let handle = JobHandle::process(child.id(), Some("roster-test-never-registered".into()), None);
+        assert!(ShellExecutor.cancel(&handle).await.is_err()); // tried for 1 s, then says so
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ShellExecutor.cancel(&handle).await.is_ok()); // its process is gone: nothing left to stop
     }
 
     #[tokio::test]

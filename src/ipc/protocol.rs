@@ -43,7 +43,7 @@ pub enum Response {
     PsResult { runs: Vec<RunSummary>},
     StatusResult { run: RunDetail },
     Log { text: String }, // the end of a job's log, read on the node that ran it
-    Cancelled { run_id: String },
+    Cancelled { run_id: String, stopped: usize, waiting: usize, errors: Vec<String> }, // running jobs stopped, jobs that hadn't started, stops that failed
     Error { message: String },
     Info(NodeInfo),
     Nodes { nodes: Vec<NodeStatus> },

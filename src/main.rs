@@ -247,7 +247,25 @@ async fn main() -> anyhow::Result<()> {
                 other => println!("{:?}", other),
             }
         },
-        Command::Cancel { .. } => { unimplemented!("cancel") },
+        Command::Cancel { id } => {
+            match client::send(Request::Cancel { run_id: id }).await? {
+                Response::Cancelled { run_id, stopped, waiting, errors } => {
+                    if stopped + waiting == 0 && errors.is_empty() {
+                        println!("{}: every job had already ended", run_id);
+                    } else {
+                        println!("{}: {} running jobs stopped, {} waiting jobs cancelled", run_id, stopped, waiting);
+                    }
+                    for error in &errors {
+                        println!("not stopped: {}", error);
+                    }
+                    if !errors.is_empty() {
+                        bail!("run `roster cancel {}` again once those nodes are back", run_id);
+                    }
+                },
+                Response::Error { message } => bail!("{}", message),
+                other => bail!("unexpected reply: {:?}", other),
+            }
+        },
     }
 
     Ok(())
