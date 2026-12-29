@@ -211,10 +211,11 @@ async fn main() -> anyhow::Result<()> {
         Command::Submit { file } => {
             let spec_yaml = tokio::fs::read_to_string(&file).await
                 .map_err(|error| anyhow::anyhow!("failed to read {}: {}", file, error))?;
-            let response = roster::ipc::client::send(
-                roster::ipc::protocol::Request::Submit { spec_yaml }
-            ).await?;
-            println!("{:?}", response);
+            match client::send(Request::Submit { spec_yaml }).await? {
+                reply @ Response::Submitted { .. } => println!("{:?}", reply),
+                Response::Error { message } => bail!("{}", message),
+                other => bail!("unexpected reply: {:?}", other),
+            }
         },
         Command::Ps => {
             let response = roster::ipc::client::send(

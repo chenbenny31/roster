@@ -1,7 +1,7 @@
 use std::path::Path;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 
 use crate::resource::pool::{Allocation, Holder};
 use crate::workflow::model::{derive_run_state, JobInstance, JobState, WorkflowRun};
@@ -109,8 +109,9 @@ impl RunStore {
         Ok(Self { pool })
     }
 
-    /// Write or overwrite the run's identity columns and its spec
+    /// Save a new submission and all its jobs in one transaction.
     pub async fn upsert_run(&self, run: &WorkflowRun) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT OR REPLACE INTO runs (run_id, workflow_name, created_at, spec_json)
              VALUES (?, ?, ?, ?)",
@@ -119,15 +120,25 @@ impl RunStore {
         .bind(&run.workflow_name)
         .bind(run.created_at.to_rfc3339())
         .bind(serde_json::to_string(&run.spec)?)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
+        for job in run.jobs.values() {
+            Self::write_job(&mut tx, &run.run_id, job, None).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
     /// Write or overwrite a job's current state to SQLite; `node` names where it runs, and its allocation
     /// is kept with it, both empty once it ended
     pub async fn upsert_job(&self, run_id: &str, job: &JobInstance, node: Option<&str>) -> anyhow::Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        Self::write_job(&mut conn, run_id, job, node).await
+    }
+
+    async fn write_job(conn: &mut SqliteConnection, run_id: &str, job: &JobInstance,
+                       node: Option<&str>) -> anyhow::Result<()> {
         let allocation = match job.executions.first() {
             Some(execution) => Some(serde_json::to_string(&execution.allocation)?),
             None => None,
@@ -147,7 +158,7 @@ impl RunStore {
         .bind(node)
         .bind(allocation)
         .bind(&job.reason)
-        .execute(&self.pool)
+        .execute(conn)
         .await?;
 
         Ok(())
@@ -406,6 +417,7 @@ mod tests {
         let spec = spec::parse("name: t\njobs:\n  - id: train\n    command: python train.py\n  - id: done\n    command: 'true'\n").unwrap();
         let mut run = WorkflowRun::new("run-1".into(), 0, spec, 0);
         store.upsert_run(&run).await.unwrap();
+        assert_eq!(store.list_jobs("run-1").await.unwrap().len(), 2);
 
         let train = run.jobs.get_mut("train").unwrap();
         train.state = JobState::Running;
@@ -427,6 +439,27 @@ mod tests {
 
         store.interrupt("run-1", "train").await.unwrap();
         assert!(store.unfinished_runs().await.unwrap().is_empty());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn a_failed_second_job_rolls_back_the_entire_submission() {
+        let path = std::env::temp_dir().join(format!("roster-store-{}.db", uuid::Uuid::new_v4()));
+        let store = RunStore::open(&path).await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_second BEFORE INSERT ON jobs
+             WHEN EXISTS (SELECT 1 FROM jobs WHERE run_id = NEW.run_id)
+             BEGIN SELECT RAISE(ABORT, 'second job rejected'); END",
+        )
+        .execute(&store.pool)
+        .await.unwrap();
+
+        let spec = spec::parse("name: t\njobs:\n  - id: a\n    command: 'true'\n  - id: b\n    command: 'true'\n").unwrap();
+        let run = WorkflowRun::new("run-1".into(), 0, spec, 0);
+        let error = store.upsert_run(&run).await.unwrap_err();
+        assert!(error.to_string().contains("second job rejected"));
+        assert!(store.get_run("run-1").await.unwrap().is_none());
+        assert!(store.list_jobs("run-1").await.unwrap().is_empty());
         std::fs::remove_file(&path).ok();
     }
 
