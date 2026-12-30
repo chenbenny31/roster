@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-0.55 -0.55 56.1 11.1" width="561" height="111" role="img" aria-label="Roster">
+  <g fill="none" stroke="#f0641a" stroke-width=".96" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 10V4a2 2 0 0 1 2-2h3"/>
+    <rect x="10" y="2" width="4" height="8" rx="2"/>
+    <path d="M25 2h-3a2 2 0 0 0 0 4a2 2 0 0 1 0 4h-3"/>
+    <path d="M32 0v8a2 2 0 0 0 2 2h1M29 2h6"/>
+    <path d="M40 6h2a2 2 0 1 0-2-2v4a2 2 0 0 0 2 2h3"/>
+    <path d="M50 10V4a2 2 0 0 1 2-2h3"/>
+  </g>
+</svg>

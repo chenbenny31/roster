@@ -1,223 +1,180 @@
-# Roster
+<h1 align="center">
+  <img src="docs/roster.svg" width="320" alt="Roster">
+</h1>
 
-Roster runs your commands on a few Linux machines with NVIDIA GPUs. You hand it an ordinary command such as `python train.py`. Roster queues it, picks a machine with free GPUs that are known to be healthy, runs it, and keeps its logs. When a job fails or waits, Roster tells you why. Training, batch inference, evaluation, and data processing all go through the same path.
+<p align="center">
+  <strong>A lightweight, single-binary GPU scheduler built for atomic, durable job control.</strong><br>
+  One queue across your machines over SSH.
+</p>
 
-**Why Roster.** With a handful of GPU machines, the usual options sit at two extremes. Running jobs by hand over SSH means watching `nvidia-smi`, picking free GPUs yourself, and finding failures late. Slurm or Kubernetes handle placement but bring cluster administration: the same accounts and config on every node, job scripts, an accounting database, and a separate monitoring stack. Roster sits between them.
+<p align="center">
+  <a href="#quick-start">Quick Start</a> · <a href="#architecture">Architecture</a> · <a href="#live-updates">Live updates</a> · <a href="#benchmarks--experiments">Experiments</a> · <a href="#roadmap">Roadmap</a>
+</p>
 
-**Easy to start**
+## Overview
 
-- **One binary, no cluster to build.** Every machine runs the same daemon, which finds its own CPUs, memory, and GPUs. `roster node add` registers a machine you already reach over SSH. There is no shared filesystem, database server, or open network port to set up.
-- **One command per job.** `roster run -- python train.py` queues the command as it is. Ask for a number of GPUs, or just for memory (`--vram 140G`), and Roster picks the fewest whole GPUs on one machine that hold it.
-- **Everything from one place.** Status, logs, and failure reasons all reach the controller, so you never log in to a node to find out what happened.
+Roster fills the gap between managing GPU jobs by hand over SSH and running a Kubernetes or Slurm cluster. If your team shares four GPUs across two Linux workstations, you can stop checking both machines for a free card and coordinating turns in chat. Run the same binary on each machine and submit to one queue. Each machine keeps its own SQLite database.
 
-**GPUs you can trust**
+**The design goal is atomic, durable scheduling from submission to GPU release.** Every change to the queue, a job's state or a GPU reservation should take effect in full or leave the previous state intact. Once Roster confirms a decision, restarting the controller or worker should never undo it.
 
-- **Only healthy GPUs get work.** Roster reads each GPU's temperature, power, and error reports. A GPU with a hardware fault is quarantined and returns only after it passes a test: Roster's own CUDA kernel check, plus NVIDIA DCGM where it is installed. A machine that just started tests its GPUs before handing them out.
-- **One job per GPU.** GPUs are handed out whole, never shared by surprise. A GPU that something outside Roster is using is skipped until it frees.
-- **Clean handover.** Each job runs in its own cgroup, so everything it started stops with it. Its GPU goes to the next job only after those processes are gone.
+Say you submit the [training example](examples/train-and-eval.yaml) before going home. This **run** contains three **jobs**. Preprocessing runs first. Training needs 12,000 MiB on one GPU. Worker A has two free 8 GiB cards. Worker B has a free 8 GiB card and a busy 24 GiB card. Roster waits for the larger card, starts training when it becomes available and runs evaluation only if training succeeds.
 
-**Keeps going when things break**
+**What works today.** The controller commits the entire workflow in one SQLite transaction before returning a run ID. If saving the third job fails, the first two never enter the queue. If you cancel while training waits, the controller saves that decision before replying. Even an immediate controller restart leaves training and evaluation cancelled.
 
-- **Jobs survive restarts.** Jobs keep running while a daemon restarts or crashes, and a restarted controller picks its runs back up. A job is never started twice after a crash or a lost message.
-- **One machine can't sink the rest.** All jobs on a machine share a memory cap that leaves room for the system. A machine that drops off shows as unreachable, not idle, and its jobs keep their GPUs until it answers.
-- **Wrong machines caught early.** A machine that doesn't have the job's program turns it down before anything starts, and the job goes to another machine.
+**What remains.** A worker can start training and lose its SSH connection before the controller receives a reply. Recovering that launch without starting a second copy is still in progress.
 
-**Always clear what's happening**
+## Key Findings
 
-- **Live view.** `roster watch` shows which job holds which GPU on which machine, within milliseconds.
-- **Waiting and failures explained.** `roster explain` says why a job waits, straight from the scheduler's decision. A failed job shows the last lines of its log, and `roster logs` prints the log from whichever machine ran it.
-- **A fair queue.** Jobs wait in order and start as soon as resources free up, and a large job can't be starved by a stream of small ones.
+- **A controller crash could undo a confirmed cancellation.** We killed the controller immediately after its reply. Both waiting jobs came back and ran in all six trials. We moved the SQLite commit ahead of the reply and repeated the test six times. Neither job ran.
+- **A missing GPU reading could look like an idle card.** A simulated GPU had 2 GiB in use when its process query failed. The old scheduler launched a job in all four trials. With the occupancy check, all four jobs waited until the GPU was idle.
+- **Thread placement cut 99th-percentile latency from 761 to 200 ns.** One writer published a million events per second to 11 readers inside one process. The lowest p99 came from putting all 12 threads on six cores sharing one L3 cache.
 
-Roster is in early development; the [roadmap](#roadmap) shows what works today.
+## Architecture
 
-## Usage
+![A controller with its own SQLite database connects over SSH to two workers. Each worker has a local SQLite database, a job event ring and two GPUs. Worker B reserves its 24 GiB card for training.](docs/architecture.svg)
 
-```bash
-roster run -- python train.py               # returns a job ID once the job is stored
-roster run --gpus 4 -- torchrun --standalone --nproc-per-node=4 train.py
-roster run --vram 140G -- 'vllm serve MODEL --tensor-parallel-size $ROSTER_GPUS'   # fewest GPUs that hold it
-roster jobs [--json]
-roster watch                                # live jobs and nodes
-roster show JOB_ID
-roster explain JOB_ID                       # why it waits, from the scheduler's own decision
-roster logs JOB_ID [--attempt N] [--follow]
-roster next JOB_ID                          # move to the front; never kills running work
-roster cancel JOB_ID                        # returns once the stop is stored, completes after cleanup
-roster retry JOB_ID                         # failed jobs wait for this
-roster start                                # on every machine; also stop, restart
-roster enable                               # start at boot and keep running after logout; also disable
-roster info [NODE]                          # this machine, or a node as the controller sees it
-roster node add SSH_ALIAS                   # on the controller
-roster node ls                              # also node rm
-roster node drain NODE_ID
-```
+The CLI talks to the controller over a Unix socket. One SSH tunnel per worker carries launch requests, status checks, stop requests and log reads. There is no separate database server to install or additional network port to open.
 
-Defaults for resources, environment, and paths come from a profile per queue or workspace, and flags such as `--gpus` override them. A command runs as an argument list without a shell, in the working directory the node's profile maps it to, with stdin from `/dev/null` and only the environment variables you choose. Every request carries an ID, so sending it again after a lost reply returns the same job. Workflow files with dependencies remain an option.
+Each daemon opens its own `~/.local/share/roster/roster.db`. For the training job above, those files contain different records.
 
-Normal events are recorded without alerts. A failure that needs action becomes an issue with the known facts and suggested actions.
-
-## Design
-
-```text
-CLI → controller: durable queue → first-fit placement → identified allocation
-                                                      │
-                         ┌────────────────────────────┴──────────────┐
-                         ▼                                           ▼
-                   worker: node A                              worker: node B
-                   managed processes                           managed processes
-                   CPU / RAM / GPUs                            CPU / RAM / GPUs
-```
-
-Every machine runs the same daemon. As a **worker**, it finds its own resources at startup and owns local admission, processes, logs, and cleanup, running many jobs at once. A daemon with registered nodes is also the **controller**, which owns the queue and placement. On a single machine both roles live in one daemon. The controller reaches each worker through one SSH connection that forwards the worker's Unix socket, so there is no network listener to secure, and closing the connection doesn't stop jobs.
-
-**Live state.** Each worker streams its job events and resource samples to the controller: a snapshot first, then batches every 10 ms and a heartbeat every second. A stream that falls behind gets a fresh snapshot. The stream is telemetry only. An exit event makes the controller ask the worker at once, and the worker's reply is what counts. `roster watch` shows every node on the controller and one node on a worker.
-
-**Identities.** A **job** is what you submit, inspect, cancel, and retry; its spec never changes. An **attempt** is one try of the whole job, and a retry creates a new one. An **execution** is one node's part of an attempt. An **allocation** is the exact CPU/RAM budget and GPU UUIDs an execution holds. Because messages name their allocation, a late "exited" report can't free resources that now belong to another job. An attempt holds a list of executions: one for now, several for coordinated jobs later.
-
-**Launch once.** A database commit and a process start can't be atomic, so starting takes four steps:
-
-1. The controller stores the attempt and its allocations in one transaction.
-2. **Prepare:** the worker rechecks its inventory, records the holds with a closed launch gate, and starts a runner inside a systemd service (cgroup v2). No user code runs yet.
-3. **Activate:** once every execution reports Prepared, the controller commits activation and the worker opens the gate.
-4. The runner gets permission exactly once. The worker records it as issued before handing it over and never issues it again. If delivery is uncertain, the outcome is `outcome_unknown` instead of a second launch.
-
-A stop closes the gate on disk first, even when it arrives before Prepare.
-
-**Release only with proof.**
-
-```text
-may_release(allocation) =
-    launch gate closed
-    AND managed process tree empty           (cgroup populated=0)
-    AND GPU checks pass                      (same UUIDs, NVML queries OK, no stray contexts)
-    AND release recorded by the worker
-```
-
-Child exit, `ECHILD`, a lost heartbeat, or a timeout never count as proof. If cleanup times out, the allocation is quarantined.
-
-**Durable state.** The controller and every worker keep SQLite with WAL and `synchronous=FULL`. Nothing is acknowledged before it commits. A failed write stops new admission and keeps known allocations held. Workers keep their journal on local disk and keep managing their jobs while the controller is down.
-
-**Queue.** There is one queue, in submission order. `next` moves a job to the front, with a limit so promoted jobs can't starve the oldest waiting one. An older job that can't fit yet gets a **ticket** on a node: until it fits, younger jobs there use only the resources it leaves spare.
-
-**Placement.** Placement is first-fit over a fixed node order: the first node that fits the whole request (CPU, RAM, and every GPU) wins, and a job never combines GPUs from two machines. Placement runs again as soon as a job exits, so freed resources don't sit idle. Busy or disconnected nodes mean the job waits; Roster rejects a job outright only when known capacity could never fit it. A node that lacks the job's program turns it down before anything starts, and the job moves on. It fails only when every node that fits has turned it down, with each node's reason. `explain` shows the decision the scheduler made:
-
-```text
-Job 42 is waiting for a GPU.
-Job 17 is stopping and has not released it yet.
-Roster will start this job when cleanup is confirmed.
-```
-
-**Resources.** A requirement ("one GPU with at least 24 GB"), the claim placement makes (that GPU's UUID), and what the backend enforces are kept separate. GPUs start as exclusive whole devices, and `CUDA_VISIBLE_DEVICES` gets their UUIDs. A job asks for a GPU count, a total VRAM, or both. With only VRAM, Roster picks the fewest GPUs on one node (1, 2, 4, or 8, the tensor-parallel sizes) that each hold an even share, and `ROSTER_GPUS` tells the job how many it got.
-
-**GPU health.** Each worker reads its GPUs through NVML. A GPU that reports a hardware Xid error, or has memory pages waiting to be retired, is quarantined by UUID, and the quarantine survives restarts. Placement skips a GPU that is quarantined, busy with work Roster didn't start, or throttling while idle. Qualification runs like an ordinary job on the GPU: a kernel test of compute and memory, then DCGM diagnostics where installed. A GPU gets no work until it passes once after its machine starts. It is tested again after a fault, after a job on it dies by a signal, and once a day while idle (`roster start --qualify-every` changes the period). Passing ends a quarantine, and `roster gpu clear` ends one by hand.
-
-**Unknown stays unknown.** A disconnected node isn't treated as empty, a missing result isn't success, and uncertain work is never started again elsewhere. After any restart, Roster loads unreleased allocations before computing free capacity and then reconciles each worker. Retries are explicit; Roster re-places a job on its own only when it can prove no execution ever got launch permission.
-
-## APIs
-
-Each worker exposes the same operations:
-
-| Operation | Contract |
-| --- | --- |
-| Info | Node identity, allocatable CPU/RAM, GPU UUIDs and health, runtime profiles |
-| Prepare | Reserve all local resources or reject; the gate stays closed |
-| Activate | Open the gate for a matching preparation |
-| Stop | Close the gate on disk, clean up, report release separately |
-| Sync | Versioned snapshot after reconnect |
-| Logs | Stream by execution and offset; recording continues while disconnected |
-
-Messages carry a protocol version, request ID, and the IDs they act on. A worker rejects an unknown required field or mode instead of ignoring it, so a multi-node job can't silently run on one node.
-
-A job request separates the resource shape from how the program is launched:
-
-```rust
-struct JobSpec {
-    shape: JobShape,
-    launcher: LauncherSpec,            // Command now, Torchrun later
-    environment: ProfileRef,
-    placement: PlacementRequirements,
-}
-
-struct JobShape {
-    nodes: NonZeroU16,
-    per_node: LocalRequirements,       // CPU/RAM budgets, GPU count and minimum memory
-}
-```
-
-1×0 is a CPU job, 1×4 is four GPUs on one node, and 2×4 is eight GPUs across two nodes. The first release accepts only `nodes = 1`.
-
-## Event broadcast
-
-The scheduler publishes job events through an in-process single-producer, multi-consumer ring ([broadcast.rs](src/broadcast.rs)) that IPC handlers subscribe to. It carries telemetry only: control messages never use it, and a consumer that falls a full lap behind reloads a snapshot. Across machines the ring stays local. Each worker has its own, and its stream to the controller is one more subscriber, so a slow or broken link never makes a worker wait. Over a network, latency comes from the link and the 10 ms batch, not the ring.
-
-Each slot is a seqlock whose payload sits in per-word `Relaxed` atomics. The first version stored it in `UnsafeCell<MaybeUninit<T>>`, and loom showed that a reader racing the writer on that cell is undefined behavior even when the version check throws the value away (Boehm, "Can Seqlocks Get Along with Programming Language Memory Models?", MSPC 2012). Slots are cache-line aligned and the sender is `!Sync`.
-
-p99 latency at 100K events/s, three unpinned runs:
-
-| Subscribers | Intel Lunar Lake, 8 cores | AMD Ryzen 9 9900X, 24 threads |
-|---|---|---|
-| 1 | 129–131 ns | 80–90 ns |
-| 2 | 154–159 ns | 210–311 ns |
-| 4 | 976–1,215 ns | 170–180 ns |
-| 7 | one run lapped; others 5.8 μs and 262 μs | 481–722 ns |
-
-- Any lap invalidates a run. 64 subscribers lapped in every run on both machines, and 23 subscribers lapped in two of three runs on the Ryzen.
-- Pinning threads to cores (`--pin`) made p50 and p99 3–12× worse on Lunar Lake, so unpinned is the default.
-- 100K events/s is a stress load, far above a scheduler's real rate of about 1–100 events/s. The numbers cover the ring alone, without scheduling, IPC, or SQL.
-
-Timing uses `CLOCK_MONOTONIC_RAW` and an HDR histogram with up to 1M samples per configuration after warmup. Reproduce with `cargo run --locked --release --bin bench_broadcast`, adding `-- --pin` for the pinning run.
-
-## Scope
-
-Supported: 64-bit Linux, NVIDIA GPUs with drivers and runtimes already installed, and one user or mutually trusted users per installation. One controller runs the cluster, with no HA.
-
-Roster won't:
-
-- Parallelize a program, split datasets, or merge outputs.
-- Copy code or data to nodes, install environments, or provision machines. A profile maps paths per node and is checked before launch.
-- Enforce per-job CPU, RAM, or VRAM limits. Those numbers are admission budgets. All jobs on a node share one memory cap that leaves headroom for the system.
-- Clean up work a job hands off outside its cgroup, for example over SSH or to a container daemon.
-
-Not planned for the first release: checkpoint or migration, MIG/MPS, isolation between untrusted users, container orchestration, an RDMA runtime, and a web dashboard.
-
-## Roadmap
-
-S5 comes before S4 because multi-node placement matters more than preemption.
-
-| Stage | Delivers | Status |
+| Machine | What it records for this run | How it uses that information |
 | --- | --- | --- |
-| S0 | Single-node prototype: YAML workflows with dependencies, CPU/RAM/VRAM budgets, first-fit GPU selection, shell processes, SQLite status, locked build | Done |
-| **P1** | **Multi-node prototype ahead of S1–S5: a daemon on every node, `node add`, one queue across nodes, live node streams, `roster run` and `watch`; no launch gate yet** | **Current** |
-| S1 | Job/attempt/execution/allocation model, FIFO with promotion and tickets, first-fit, typed claims, request IDs | Next |
-| S2 | Reliable local execution: runner, launch gate, systemd service, cancel, deadlines, restart recovery | Planned |
-| S3 | GPUs by UUID, exclusive allocation, release checks on real hardware | Planned |
-| S5 | Shared queue across nodes: enrollment, drain, profiles, reconciliation; CPU-only can follow S2 | Planned |
-| S4 | Opt-in preemption of restartable GPU jobs (`preempt=restart`, minimum runtime, once per job) | Planned |
-| S6 | CLI polish, notifications, log following | Planned |
-| S7 | Coordinated multi-node jobs with Torchrun: whole-bundle reservation, group start, stop, and retry, rendezvous per attempt | Planned |
-| S8 | RDMA, GPUDirect, and NUMA/topology placement on tested hardware | Planned |
-| S9 | Checkpoint resume, elasticity, service replicas, and roles, each with its own design | Planned |
+| Controller | Workflow, jobs, placement and cancellation | Rebuilds the queue before dispatch resumes. |
+| Worker A | No GPU reservation for this run | Both 8 GiB cards remain available. |
+| Worker B | The run ID, job ID and GPU allocation in `holds` | Checks for the process or its exit record after a restart. |
 
-The current prototype uses its own commands:
+The controller can also run jobs locally. If several controllers share a worker, the worker checks its own reservations before accepting a launch. A second request for a card already held by another job gets a busy response.
+
+### Live updates
+
+Each daemon has a **single-producer, multiple-consumer (SPMC) [broadcast ring](src/broadcast.rs)**. The scheduler publishes a job transition once. Each reader advances independently, so a slow monitor can fall behind without holding up the scheduler.
+
+The ring holds 256 events. A Loom test caught a race when the writer reused a slot during a read. The ring now uses per-word atomics and checks the slot version around each read. If a reader falls a full lap behind, the stream sends a new snapshot. Intermediate events can be lost.
+
+The development build's `Subscribe` interface starts with a snapshot, checks for job changes every 10 ms and sends a heartbeat with node and GPU readings every second. The controller still polls workers for job status. Check the individual job state when reading `roster status`. The run may show `Running` while its only job is still `Queued`. For live status today, use `watch -n 1 roster status "$RUN_ID"`. The built-in `roster watch` is on the [roadmap](#roadmap).
+
+## Design Decisions
+
+### Commit before replying
+
+Suppose you notice a mistake in the dataset and cancel a workflow. The training job is `Queued` and evaluation is `Pending`. The controller confirms the cancellation, then crashes before either job row changes.
+
+On restart, the controller reads `runs.cancelled_at` before the scheduler can dispatch work. The timestamp applies to the entire run, including both jobs with stale states. The [restart experiment](docs/experiments.md#controller-restarts) reproduced this exact timing.
+
+While SQLite commits, the scheduler pauses new dispatches for that run. Other runs can still progress. A failed write returns an error. Retrying a saved cancellation preserves the original timestamp.
+
+### Reserve the GPU where the job runs
+
+A request that no machine can satisfy fails at submission. A request that fits a busy GPU waits. For a single GPU, the controller picks the first online machine with enough CPU slots, host memory and an eligible card.
+
+The worker checks occupancy and throttling again immediately before launch. If the process count or memory reading is missing, or compute processes hold at least 1,024 MiB in total, a new job must wait. A job that already holds the card keeps it.
+
+A separate qualification job tests an idle GPU. It can run a CUDA computation and memory check. When `dcgmi` is installed, its diagnostic must pass too. If no test can run, the result is `Unknown`. A passing card can take new jobs without repeating the full test before every launch.
+
+### Keep the reservation until the process exits
+
+When you cancel a running job, the controller asks the worker to stop it. The worker releases the reservation when it observes the exit. If the worker restarts, it uses saved holds and evidence from the operating system to find jobs that survived.
+
+The worker writes its reservation separately. If that write fails, the worker currently logs a warning and can still launch the job. It may forget the reservation after a restart.
+
+## Quick Start
+
+From the repository root on 64-bit Linux with Rust, Cargo and a C compiler installed, try the [two-job CPU example](examples/cpu-only.yaml).
 
 ```bash
-cargo build --locked                 # add --features nvml for NVIDIA discovery and GPU readings
-roster start                         # also stop, restart, info; enable and disable use systemd
-roster node add SSH_ALIAS            # on the controller, then roster restart; also node ls, node rm
-roster info NODE                     # state, running jobs, free resources, GPU readings and health
-roster gpu clear NODE GPU            # end a quarantine by hand
+cargo build --locked --bin roster
+export PATH="$PWD/target/debug:$PATH"
+roster start
 roster submit examples/cpu-only.yaml
-roster ps
-roster status <run-id>               # job states, and why a job failed or which nodes turned it down
-roster logs <run-id>/<job-id>        # the end of the log, read on the node that ran it
 ```
 
-Each job already runs in its own systemd scope under a memory-capped `roster.slice` and gets whole GPUs. GPU health, quarantine, and qualification work as described above. Jobs keep running through a daemon restart, and a restarted controller takes back its unfinished runs. Still to come in P1: `roster run`, `watch`, `explain`, and the ordered queue with tickets.
+Copy the ID from `Submitted { run_id: "..." }` or find it with `roster ps`.
 
-Shared GPUs are a separate branch after S3, for example an 8 GB and a 2 GB job on one 16 GB card. They need per-job claims and a validated backend (budgets, MPS, or MIG). A memory split says nothing about compute share.
+```bash
+RUN_ID="paste-your-run-id-here"
+roster status "$RUN_ID"
+roster logs "$RUN_ID/world"
+```
 
-Open questions: systemd and cgroup support on target machines (S2), whether the launch gate holds at every crash point (S2), how soon a GPU is safe to reuse after cancel (S3), the notification channel (S6), controller capacity (S5), and how group bundles interact with tickets and who owns the rendezvous endpoint (S7).
+Once both jobs show `Succeeded`, the log prints `world`. Run `roster stop` when finished.
 
-## License
+<details>
+<summary><strong>Submit your own Python training script to a GPU worker</strong></summary>
 
-GPL-3.0
+Build with `cargo build --locked --bin roster --features nvml` on both machines. The worker needs an NVIDIA driver, a systemd user session and `roster` on its noninteractive SSH path. Keep Roster's home directories separate. After stopping the CPU example, replace `gpu-box` with your SSH alias.
+
+```bash
+roster start
+roster node add gpu-box
+roster restart
+roster node ls
+roster info gpu-box
+```
+
+Adding the worker enables its user service. Restarting the controller loads the new node list. The CLI accepts YAML through `roster submit <FILE>`. To run one script without saving a file, use standard input.
+
+```bash
+roster submit /dev/stdin <<'YAML'
+name: training
+jobs:
+  - id: train
+    command: python3 pytorch.py
+    resources: {gpu: 1, vram_mb: 12000}
+YAML
+```
+
+Supply `pytorch.py` and its environment on each eligible host. Use absolute paths if the daemon starts in a different directory. Set `RUN_ID` to the new ID and use `roster logs "$RUN_ID/train"` for output or `roster cancel "$RUN_ID"` to cancel.
+
+</details>
+
+## Benchmarks / Experiments
+
+### Job recovery and GPU admission
+
+| Failure observed | Before | After | Data |
+| --- | ---: | ---: | --- |
+| Cancelled jobs ran after a controller restart | 6/6 | 0/6 | [Controller trials](docs/cancellations.jsonl) |
+| A job launched with GPU process data missing | 4/4 | 0/4 | [Simulated readings](docs/occupancy.jsonl) |
+
+Waiting 500 ms before killing the controller hid the original bug. A control job ran exactly once in every trial. The GPU test held memory use constant while the process query failed. Neither experiment estimates how often these faults occur.
+
+We also tested the [diagram](#architecture) with three daemons on one host, simulated GPU readings and local sockets standing in for SSH. A Python script printed its assigned GPU. Only Worker B recorded the reservation. Two subscribers on the controller and two on B each saw the job start and finish.
+
+### SPMC event delivery
+
+On a Ryzen 9 9900X, one writer published a million events per second to 11 readers. Each row is the median of three runs with 110 million measured deliveries per run. We combined all reader histograms.
+
+| Thread placement | p99 | p99.9 |
+| --- | ---: | ---: |
+| Linux default | 761 ns | 5.711 µs |
+| 12 physical cores across two L3 caches | 762 ns | 2.245 µs |
+| 6 cores sharing one L3, two threads per core | 200 ns | 2.897 µs |
+
+The last layout changed both cache placement and the use of sibling threads. Their individual effects remain unknown. The [experiment notes](docs/experiments.md#event-delivery-and-cpu-placement) compare these layouts with an earlier pinning test that slowed down. See the [individual runs](docs/broadcast.csv). The benchmark excludes the stream's batching interval and SSH latency.
+
+## Limitations
+
+- **Recovery.** A launch already in flight can still start after cancellation. Check the worker before submitting a replacement. A delayed status poll can also report a cancelled job as failed.
+- **Connectivity.** An unreachable worker can prevent controller startup. If an established connection drops, Roster stops placing jobs there and tries to reconnect.
+- **Isolation.** Use Roster with trusted users. CPU and RAM requests guide placement. External programs can still open a reserved GPU. Jobs run with the daemon's environment and working directory.
+- **GPU health.** A newly quarantined GPU can still receive work before the scheduler sees the change. An older qualification result can clear a newer quarantine.
+- **Queue order.** A stream of small jobs can keep a larger job waiting indefinitely.
+
+### Roadmap
+
+The goal is fully atomic and durable scheduling across controller and worker restarts. The first milestone focuses on one exclusive GPU per training job.
+
+- [ ] Submit a command directly with `roster run -- python3 pytorch.py`.
+- [ ] Show live jobs, GPU holders and worker health with `roster watch` and follow logs with `roster logs --follow`.
+- [ ] Give blocked jobs a reason and prevent starvation in an ordered queue.
+- [ ] Close the remaining cancellation and GPU quarantine races.
+- [ ] Persist worker launches before starting processes and reconcile lost replies without launching a second copy.
+- [ ] Read worker event streams over existing SSH tunnels and verify GPU identity before reuse.
+- [ ] Make best-fit placement the default and account for CPU and memory locality around each GPU.
+- [ ] Check model readiness and measure how training and inference jobs interact on shared machines.
+
+## Documentation
+
+- [Scheduling and recovery](docs/scheduling.md) covers resource requests, GPU eligibility, storage paths and worker setup.
+- [Experiment notes](docs/experiments.md) include failure cases, regression commands and the raw measurements.
+- [License](LICENSE) · GPL-3.0

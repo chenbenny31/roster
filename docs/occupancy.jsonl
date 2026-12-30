@@ -1,0 +1,8 @@
+{"build": "before", "scenario": "Q", "baseline": "Queued", "used": 2048, "processes": null, "process_MiB": null, "state": "Succeeded", "markers": ["gpu=0"], "end": ["Succeeded", ["gpu=0"]]}
+{"build": "before", "scenario": "Q1", "baseline": "Queued", "used": 2048, "processes": null, "process_MiB": null, "state": "Succeeded", "markers": ["gpu=0"], "end": ["Succeeded", ["gpu=0"]]}
+{"build": "before", "scenario": "Q3", "baseline": "Queued", "used": 2048, "processes": null, "process_MiB": null, "state": "Succeeded", "markers": ["gpu=0"], "end": ["Succeeded", ["gpu=0"]]}
+{"build": "before", "scenario": "Q2", "baseline": "Queued", "used": 2048, "processes": null, "process_MiB": null, "state": "Succeeded", "markers": ["gpu=0"], "end": ["Succeeded", ["gpu=0"]]}
+{"build": "after", "scenario": "Q1", "baseline": "Queued", "used": 2048, "processes": null, "process_MiB": null, "state": "Queued", "markers": [], "end": ["Succeeded", ["gpu=0"]]}
+{"build": "after", "scenario": "Q3", "baseline": "Queued", "used": 2048, "processes": null, "process_MiB": null, "state": "Queued", "markers": [], "end": ["Succeeded", ["gpu=0"]]}
+{"build": "after", "scenario": "Q", "baseline": "Queued", "used": 2048, "processes": null, "process_MiB": null, "state": "Queued", "markers": [], "end": ["Succeeded", ["gpu=0"]]}
+{"build": "after", "scenario": "Q2", "baseline": "Queued", "used": 2048, "processes": null, "process_MiB": null, "state": "Queued", "markers": [], "end": ["Succeeded", ["gpu=0"]]}
