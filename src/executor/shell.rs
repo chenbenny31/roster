@@ -11,7 +11,7 @@ use nix::unistd::Pid;
 use nix::errno::Errno;
 use tokio::time::{sleep, Duration};
 
-use crate::executor::{Executor, ExecutorError, PollResult, JobHandle};
+use crate::executor::{Backend, Executor, ExecutorError, PollResult, JobHandle};
 use crate::workflow::model::JobInstance;
 use crate::paths::job_log_path;
 use crate::resource::pool::Allocation;
@@ -102,10 +102,23 @@ impl Executor for ShellExecutor {
     }
 
     async fn poll(&self, handle: &JobHandle) -> Result<PollResult, ExecutorError> {
-        match (handle.scope(), handle.exit_file()) {
-            (Some(unit), Some(exit_file)) => Ok(poll_scope(handle.host_pid, unit, exit_file).await),
-            _ => poll_child(handle.host_pid),
+        let Backend::Process { scope, exit_file, exit } = &handle.backend else {
+            return Err(ExecutorError::WaitFailed(std::io::Error::other("not a local process handle")));
+        };
+
+        // Only one poll can reap the child. Keep its exit for every clone of this handle.
+        let mut cached = exit.lock().await;
+        if let Some(exit_code) = *cached {
+            return Ok(PollResult::Exited { exit_code });
         }
+        let result = match (scope, exit_file) {
+            (Some(unit), Some(path)) => poll_scope(handle.host_pid, unit, path).await,
+            _ => poll_child(handle.host_pid)?,
+        };
+        if let PollResult::Exited { exit_code } = result {
+            *cached = Some(exit_code);
+        }
+        Ok(result)
     }
 
     /// A scope: systemd sends SIGTERM to everything in it and SIGKILL after 5 s; systemd-run registers it a few ms
@@ -454,6 +467,21 @@ mod tests {
         let log_path = job_log_path(&run, "gpu-echo-job");
         let contents = fs::read_to_string(&log_path).unwrap();
         assert!(contents.contains("cuda=1 python=1"), "{}", contents);
+    }
+
+    #[tokio::test]
+    async fn cloned_handles_keep_the_first_child_exit() {
+        for (command, expected) in [("exit 7", 7), ("kill -TERM $$", -1), ("exit 0", 0)] {
+            let child = Command::new("sh").args(["-c", command]).spawn().unwrap();
+            let handle = JobHandle::process(child.id(), None, None);
+            drop(child); // the executor reaps it with waitpid
+            let other = handle.clone();
+
+            let first = tokio::time::timeout(Duration::from_secs(5), wait_exit(&ShellExecutor, &handle)).await.unwrap();
+            assert_eq!(first, expected);
+            let next = ShellExecutor.poll(&other).await.unwrap();
+            assert!(matches!(next, PollResult::Exited { exit_code } if exit_code == expected), "{next:?}");
+        }
     }
 
     // the tests below need a systemd user manager; without one they pass trivially
