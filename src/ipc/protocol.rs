@@ -48,7 +48,7 @@ pub enum Request {
 #[serde(tag = "type")]
 pub enum Response {
     Pong,
-    Submitted { run_id: String },
+    Submitted { run_id: String, seq_id: Option<i64> },
     PsResult { runs: Vec<RunSummary>},
     StatusResult { run: RunDetail },
     Log { text: String }, // the end of a job's log, read on the node that ran it
@@ -154,6 +154,10 @@ mod tests {
         let req = Request::Submit { spec_yaml: "name: test\njobs: []".into() };
         let Request::Submit { spec_yaml } = round_trip_request(req) else { panic!() };
         assert_eq!(spec_yaml, "name: test\njobs: []");
+
+        let old = r#"{"type":"Submitted","run_id":"r"}"#;
+        let reply: Response = serde_json::from_str(old).unwrap();
+        assert!(matches!(reply, Response::Submitted { seq_id: None, .. }));
     }
 
     #[test]

@@ -92,13 +92,14 @@ async fn handle_submit(spec_yaml: String, state: Arc<DaemonState>) -> Response {
     let job_seq_start = state.job_counter.fetch_add(spec.jobs.len() as u64, Ordering::Relaxed);
     let run = WorkflowRun::new(run_id.clone(), run_seq, spec, job_seq_start);
 
-    if let Err(error) = state.store.upsert_run(&run).await {
-        return Response::Error { message: format!("could not save the run: {}", error) };
-    }
+    let seq_id = match state.store.upsert_run(&run).await {
+        Ok(id) => id,
+        Err(error) => return Response::Error { message: format!("could not save the run: {}", error) },
+    };
 
     state.runs.lock().await.insert(run_id.clone(), run);
 
-    Response::Submitted { run_id }
+    Response::Submitted { run_id, seq_id: Some(seq_id) }
 }
 
 /// This machine's daemon: identity, inventory, and the jobs it runs as controller or worker

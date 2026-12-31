@@ -114,9 +114,10 @@ impl RunStore {
     }
 
     /// Save a new submission and its jobs atomically. Reject duplicate IDs to preserve prior decisions.
-    pub async fn upsert_run(&self, run: &WorkflowRun) -> anyhow::Result<()> {
+    /// Return the run's SeqID only after the transaction commits.
+    pub async fn upsert_run(&self, run: &WorkflowRun) -> anyhow::Result<i64> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO runs (run_id, workflow_name, created_at, spec_json)
              VALUES (?, ?, ?, ?)",
         )
@@ -131,7 +132,7 @@ impl RunStore {
             Self::write_job(&mut tx, &run.run_id, job, None).await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(inserted.last_insert_rowid())
     }
 
     /// Commit an active run's first cancellation request before stopping jobs or replying.
@@ -488,7 +489,8 @@ mod tests {
         let store = RunStore::open(&path).await.unwrap();
         let spec = spec::parse("name: t\njobs:\n  - id: train\n    command: python train.py\n  - id: done\n    command: 'true'\n").unwrap();
         let mut run = WorkflowRun::new("run-1".into(), 0, spec, 0);
-        store.upsert_run(&run).await.unwrap();
+        let seq_id = store.upsert_run(&run).await.unwrap();
+        assert_eq!(store.get_run("run-1").await.unwrap().unwrap().seq_id, seq_id);
         assert_eq!(store.list_jobs("run-1").await.unwrap().len(), 2);
 
         let train = run.jobs.get_mut("train").unwrap();

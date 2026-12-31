@@ -13,7 +13,7 @@ use tokio::time::{sleep, Duration, Instant};
 use tracing_subscriber::EnvFilter;
 
 use roster::ipc::client;
-use roster::ipc::protocol::{parse_cancel_id, NodeInfo, NodeStatus, Request, Response};
+use roster::ipc::protocol::{parse_cancel_id, NodeInfo, NodeStatus, Request, Response, RunSummary};
 use roster::node;
 use roster::paths::{daemon_log_path, nodes_path, socket_path, unit_path};
 use roster::resource::discovery::{self, SystemResources};
@@ -212,7 +212,8 @@ async fn main() -> anyhow::Result<()> {
             let spec_yaml = tokio::fs::read_to_string(&file).await
                 .map_err(|error| anyhow::anyhow!("failed to read {}: {}", file, error))?;
             match client::send(Request::Submit { spec_yaml }).await? {
-                reply @ Response::Submitted { .. } => println!("{:?}", reply),
+                Response::Submitted { run_id, seq_id: Some(id) } => println!("Submitted run #{id}  {run_id}"),
+                Response::Submitted { run_id, seq_id: None } => println!("Submitted run {run_id}"),
                 Response::Error { message } => bail!("{}", message),
                 other => bail!("unexpected reply: {:?}", other),
             }
@@ -223,8 +224,10 @@ async fn main() -> anyhow::Result<()> {
                 None => Request::Ps,
             };
             match client::send(request).await? {
+                Response::PsResult { runs } => write_runs(std::io::stdout().lock(), runs)?,
+                reply @ Response::StatusResult { .. } => println!("{:?}", reply),
                 Response::Error { message } => bail!("{}", message),
-                reply => println!("{:?}", reply),
+                other => bail!("unexpected reply: {:?}", other),
             }
         },
         Command::Log { id } => {
@@ -491,6 +494,29 @@ async fn stop(force: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn write_runs(mut out: impl std::io::Write, runs: Vec<RunSummary>) -> std::io::Result<()> {
+    if runs.is_empty() {
+        return writeln!(out, "No runs yet.");
+    }
+
+    let mut rows = vec![["SeqID".into(), "NAME".into(), "STATE".into(), "UUID".into()]];
+    for run in runs {
+        let id = run.seq_id.map_or_else(|| "-".into(), |n| n.to_string());
+        let mut name = run.workflow_name.replace(char::is_control, "?");
+        if name.chars().count() > 24 {
+            name = name.chars().take(23).chain(['…']).collect();
+        }
+        rows.push([id, name, run.status, run.run_id]);
+    }
+
+    let width = |i: usize| rows.iter().map(|row| row[i].chars().count()).max().unwrap();
+    let (ids, names, states) = (width(0), width(1), width(2));
+    for [id, name, state, uuid] in rows {
+        writeln!(out, "{id:<ids$}  {name:<names$}  {state:<states$}  {uuid}")?;
+    }
+    Ok(())
+}
+
 fn print_info(info: &NodeInfo) {
     println!("roster {}, daemon pid {}, {} jobs running", info.version, info.pid, info.running_jobs);
     println!("socket  {}", info.socket);
@@ -562,6 +588,24 @@ fn print_node(status: &NodeStatus) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_overview_preserves_uuids_and_handles_older_daemons() {
+        let mut out = Vec::new();
+        write_runs(&mut out, vec![]).unwrap();
+        assert_eq!(out, b"No runs yet.\n");
+        out.clear();
+
+        let uuid = "abcd1234-1234-4abc-8123-0123456789ab";
+        let run = RunSummary {
+            seq_id: None, workflow_name: "train\nx".into(),
+            status: "Succeeded".into(), run_id: uuid.into(),
+        };
+        write_runs(&mut out, vec![run]).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), format!(
+            "SeqID  NAME     STATE      UUID\n-      train?x  Succeeded  {uuid}\n"
+        ));
+    }
 
     #[test]
     fn status_lists_or_selects_a_run() {
