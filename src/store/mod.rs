@@ -31,6 +31,7 @@ pub struct RunStore {
 /// Flatten run row returned from SELECT queries, `status` is computed at read time
 #[derive(Debug)]
 pub struct RunRow {
+    pub seq_id:        i64, // SQLite rowid for read-only shortcuts. May be reused.
     pub run_id:        String,
     pub workflow_name: String,
     pub status:        String,
@@ -285,7 +286,7 @@ impl RunStore {
     /// List all runs ordered by creation time descending, with status derived from each run's job
     pub async fn list_runs(&self) -> anyhow::Result<Vec<RunRow>> {
         let rows = sqlx::query(
-            "SELECT r.run_id, r.workflow_name, r.created_at, j.state AS job_state
+            "SELECT r.rowid AS seq_id, r.run_id, r.workflow_name, r.created_at, j.state AS job_state
              FROM runs r
              LEFT JOIN jobs j on j.run_id = r.run_id
              ORDER BY r.created_at DESC, r.run_id",
@@ -308,7 +309,8 @@ impl RunStore {
                 if let Some(finished) = current.take() {
                     result.push(finished.into_run_row());
                 }
-                current = Some(RunAccumulator { run_id, workflow_name, created_at, job_states: Vec::new() });
+                let seq_id = row.get("seq_id");
+                current = Some(RunAccumulator { seq_id, run_id, workflow_name, created_at, job_states: Vec::new() });
             }
 
             if let Some(state_str) = job_state {
@@ -326,7 +328,7 @@ impl RunStore {
     /// Get a single run by ID, return None if not found
     pub async fn get_run(&self, run_id: &str) -> anyhow::Result<Option<RunRow>> {
         let rows = sqlx::query(
-            "SELECT r.run_id, r.workflow_name, r.created_at, j.state AS job_state
+            "SELECT r.rowid AS seq_id, r.run_id, r.workflow_name, r.created_at, j.state AS job_state
              FROM runs r
              LEFT JOIN jobs j on j.run_id = r.run_id
              WHERE r.run_id = ?",
@@ -343,6 +345,7 @@ impl RunStore {
         let created_at: String = rows[0].get("created_at");
 
         let mut accumulator = RunAccumulator {
+            seq_id: rows[0].get("seq_id"),
             run_id: run_id.to_string(),
             workflow_name,
             created_at,
@@ -397,6 +400,7 @@ async fn add_column(pool: &SqlitePool, table: &str, column: &str) -> anyhow::Res
 
 /// Accumulates one run's identity plus its jobs' states
 struct RunAccumulator {
+    seq_id:         i64,
     run_id:         String,
     workflow_name:  String,
     created_at:     String,
@@ -422,6 +426,7 @@ impl RunAccumulator {
     fn into_run_row(self) -> RunRow {
         let status = derive_run_state(self.job_states.into_iter()).as_str().to_string();
         RunRow {
+            seq_id:        self.seq_id,
             run_id:        self.run_id,
             workflow_name: self.workflow_name,
             status,
@@ -469,6 +474,27 @@ mod tests {
         store.interrupt("run-1", "train").await.unwrap();
         assert!(store.unfinished_runs().await.unwrap().is_empty());
         std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn list_and_detail_use_the_run_rowid_instead_of_list_position() {
+        let path = std::env::temp_dir().join(format!("roster-store-{}.db", uuid::Uuid::new_v4()));
+        let store = RunStore::open(&path).await.unwrap();
+        sqlx::query(
+            "INSERT INTO runs (rowid, run_id, workflow_name, created_at) VALUES
+             (42, 'old', 'train', '2026-01-01'), (7, 'new', 'probe', '2026-01-02')",
+        )
+        .execute(&store.pool).await.unwrap();
+
+        let runs = store.list_runs().await.unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!((runs[0].seq_id, runs[1].seq_id), (7, 42));
+        for run in runs {
+            let detail = store.get_run(&run.run_id).await.unwrap().unwrap();
+            assert_eq!(detail.seq_id, run.seq_id);
+        }
+        store.pool.close().await;
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

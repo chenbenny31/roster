@@ -275,6 +275,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Err(error) => Response::Error { message: format!("db error: {}", error) },
                 Ok(rows) => Response::PsResult {
                     runs: rows.into_iter().map(|row| RunSummary {
+                        seq_id: Some(row.seq_id),
                         run_id: row.run_id,
                         workflow_name: row.workflow_name,
                         status: row.status,
@@ -294,6 +295,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             };
             Response::StatusResult {
                 run: RunDetail {
+                    seq_id: Some(run_row.seq_id),
                     run_id: run_row.run_id,
                     workflow_name: run_row.workflow_name,
                     status: run_row.status,

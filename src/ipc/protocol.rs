@@ -90,6 +90,7 @@ pub struct NodeStatus {
 #[derive(Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct RunSummary {
+    pub seq_id:        Option<i64>, // absent on older daemons
     pub run_id:        String,
     pub workflow_name: String,
     pub status:        String,
@@ -111,6 +112,7 @@ pub struct JobDetail {
 #[derive(Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct RunDetail {
+    pub seq_id:        Option<i64>, // absent on older daemons
     pub run_id:        String,
     pub workflow_name: String,
     pub status:        String,
@@ -200,10 +202,13 @@ mod tests {
     #[test]
     fn run_summary_missing_field_defaults_instead_of_failing() {
         let json = r#"{"run_id": "abc-123", "workflow_name": "train"}"#;
-        let summary: RunDetail = serde_json::from_str(json).unwrap();
-        assert_eq!(summary.run_id, "abc-123");
-        assert_eq!(summary.workflow_name, "train");
-        assert_eq!(summary.status, "");
+        let summary: RunSummary = serde_json::from_str(json).unwrap();
+        let detail: RunDetail = serde_json::from_str(json).unwrap();
+        assert_eq!(summary.seq_id, None);
+        assert_eq!(detail.seq_id, None);
+        assert_eq!(detail.run_id, "abc-123");
+        assert_eq!(detail.workflow_name, "train");
+        assert_eq!(detail.status, "");
     }
 
     #[test]
