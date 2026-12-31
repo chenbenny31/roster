@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use chrono::Utc;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteRow};
@@ -31,8 +32,9 @@ pub struct RunStore {
 /// One job in the run overview. Keep the stored state for display.
 #[derive(Debug)]
 pub struct JobSummary {
-    pub job_id: String,
-    pub state:  String,
+    pub position: Option<usize>, // one-based, only when declared in the saved workflow
+    pub job_id:   String,
+    pub state:    String,
 }
 
 /// A run and its jobs, with status computed at read time
@@ -44,6 +46,30 @@ pub struct RunRow {
     pub status:        String,
     pub created_at:    String,
     pub jobs:          Vec<JobSummary>,
+}
+
+impl RunRow {
+    /// Use the same positions as read_log_ids, even when a job row is missing.
+    fn order_jobs(&mut self, row: &SqliteRow) {
+        let Ok(Some(saved)) = row.try_get::<Option<&str>, _>("spec_json") else {
+            return;
+        };
+        let Ok(spec) = serde_json::from_str::<crate::workflow::spec::WorkflowSpec>(saved) else {
+            tracing::warn!(run_id = %self.run_id, "unreadable job order");
+            return;
+        };
+        let mut positions = HashMap::with_capacity(spec.jobs.len());
+        for (i, job) in spec.jobs.iter().enumerate() {
+            if positions.insert(job.id.as_str(), i + 1).is_some() {
+                tracing::warn!(run_id = %self.run_id, "duplicate job in saved spec");
+                return;
+            }
+        }
+        for job in &mut self.jobs {
+            job.position = positions.get(job.job_id.as_str()).copied();
+        }
+        self.jobs.sort_by_key(|job| (job.position.is_none(), job.position));
+    }
 }
 
 /// Flatten job row return from SELECT queries
@@ -292,42 +318,37 @@ impl RunStore {
         Ok(saved)
     }
 
-    /// List all runs ordered by creation time descending, with status derived from each run's job
+    /// Read runs and jobs in one snapshot, then release the read lock before parsing specs.
     pub async fn list_runs(&self) -> anyhow::Result<Vec<RunRow>> {
-        let rows = sqlx::query(
-            "SELECT r.rowid AS seq_id, r.run_id, r.workflow_name, r.created_at, j.job_id, j.state AS job_state
-             FROM runs r
-             LEFT JOIN jobs j on j.run_id = r.run_id
-             ORDER BY r.created_at DESC, r.run_id",
+        let mut tx = self.pool.begin().await?;
+        let runs = sqlx::query(
+            "SELECT rowid AS seq_id, run_id, workflow_name, created_at, spec_json
+             FROM runs ORDER BY created_at DESC, run_id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+        let jobs = sqlx::query(
+            "SELECT run_id, job_id, state AS job_state FROM jobs ORDER BY run_id, job_id",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
 
-        let mut result: Vec<RunRow> = Vec::new();
-        let mut current: Option<RunAccumulator> = None;
-
-        for row in rows {
-            let run_id: String = row.get("run_id");
-            let workflow_name: String = row.get("workflow_name");
-            let created_at: String = row.get("created_at");
-
-            let is_new_run = current.as_ref().map(|acc| acc.run_id != run_id).unwrap_or(true);
-
-            if is_new_run {
-                if let Some(finished) = current.take() {
-                    result.push(finished.into_run_row());
-                }
-                let seq_id = row.get("seq_id");
-                current = Some(RunAccumulator { seq_id, run_id, workflow_name, created_at, jobs: Vec::new() });
+        let mut pending: Vec<_> = runs.iter().map(RunAccumulator::new).collect();
+        let mut by_id: HashMap<&str, _> = runs.iter().zip(&mut pending)
+            .map(|(row, run)| (row.get("run_id"), run)).collect();
+        for job in jobs {
+            if let Some(run) = by_id.get_mut(job.get::<&str, _>("run_id")) {
+                run.push_job(&job);
             }
-
-            current.as_mut().unwrap().push_job(&row);
         }
 
-        if let Some(finished) = current.take() {
-            result.push(finished.into_run_row());
+        let mut result = Vec::with_capacity(runs.len());
+        for (accumulator, row) in pending.into_iter().zip(runs) {
+            let mut run = accumulator.into_run_row();
+            run.order_jobs(&row);
+            result.push(run);
         }
-
         Ok(result)
     }
 
@@ -371,36 +392,36 @@ impl RunStore {
 
     /// Get a single run by ID, return None if not found
     pub async fn get_run(&self, run_id: &str) -> anyhow::Result<Option<RunRow>> {
+        let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
             "SELECT r.rowid AS seq_id, r.run_id, r.workflow_name, r.created_at, j.job_id, j.state AS job_state
              FROM runs r
              LEFT JOIN jobs j on j.run_id = r.run_id
-             WHERE r.run_id = ?",
+             WHERE r.run_id = ? ORDER BY j.job_id",
         )
         .bind(run_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
 
         if rows.is_empty() {
-            return Ok(None)
+            tx.commit().await?;
+            return Ok(None);
         }
 
-        let workflow_name: String = rows[0].get("workflow_name");
-        let created_at: String = rows[0].get("created_at");
+        let saved = sqlx::query("SELECT spec_json FROM runs WHERE run_id = ?")
+            .bind(run_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
 
-        let mut accumulator = RunAccumulator {
-            seq_id: rows[0].get("seq_id"),
-            run_id: run_id.to_string(),
-            workflow_name,
-            created_at,
-            jobs: Vec::new(),
-        };
-
+        let mut accumulator = RunAccumulator::new(&rows[0]);
         for row in &rows {
             accumulator.push_job(row);
         }
 
-        Ok(Some(accumulator.into_run_row()))
+        let mut run = accumulator.into_run_row();
+        run.order_jobs(&saved);
+        Ok(Some(run))
     }
 
     /// List all jobs for a run ordered by job_id
@@ -449,10 +470,20 @@ struct RunAccumulator {
 }
 
 impl RunAccumulator {
+    fn new(row: &SqliteRow) -> Self {
+        Self {
+            seq_id: row.get("seq_id"),
+            run_id: row.get("run_id"),
+            workflow_name: row.get("workflow_name"),
+            created_at: row.get("created_at"),
+            jobs: Vec::new(),
+        }
+    }
+
     fn push_job(&mut self, row: &SqliteRow) {
         // A LEFT JOIN returns a null state for a run without jobs.
         if let Some(state) = row.get::<Option<String>, _>("job_state") {
-            self.jobs.push(JobSummary { job_id: row.get("job_id"), state });
+            self.jobs.push(JobSummary { position: None, job_id: row.get("job_id"), state });
         }
     }
 
@@ -538,7 +569,7 @@ mod tests {
             run_id: "run-1".into(),
             workflow_name: "test".into(),
             created_at: "2026-01-01".into(),
-            jobs: vec![JobSummary { job_id: "train".into(), state: "Unrecognized".into() }],
+            jobs: vec![JobSummary { position: None, job_id: "train".into(), state: "Unrecognized".into() }],
         }.into_run_row();
         assert_eq!(row.status, "Failed");
         assert_eq!(row.jobs[0].state, "Unrecognized");
@@ -580,6 +611,12 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         store.upsert_run(&WorkflowRun::new(id.clone(), 0, spec, 0)).await.unwrap();
 
+        let detail = store.get_run(&id).await.unwrap().unwrap();
+        let positions = |row: &RunRow| row.jobs.iter()
+            .map(|j| (j.job_id.clone(), j.position)).collect::<Vec<_>>();
+        assert_eq!(positions(&detail), [("z".into(), Some(1)), ("1".into(), Some(2))]);
+        assert_eq!(positions(&store.list_runs().await.unwrap()[0]), positions(&detail));
+
         for (run, job, expected) in [("1", "1", "z"), ("1", "2", "1"), ("1", "z", "z"), (id.as_str(), "1", "1")] {
             let ids = store.read_log_ids(run.into(), job.into()).await.unwrap();
             assert_eq!(ids, (id.clone(), expected.into()));
@@ -587,6 +624,30 @@ mod tests {
         for invalid in ["0", "3", "18446744073709551616"] {
             assert!(store.read_log_ids("1".into(), invalid.into()).await.is_err());
         }
+
+        sqlx::query("UPDATE jobs SET job_id = 'extra' WHERE job_id = 'z'")
+            .execute(&store.pool).await.unwrap();
+        let gap = store.get_run(&id).await.unwrap().unwrap();
+        assert_eq!(positions(&gap), [("1".into(), Some(2)), ("extra".into(), None)]);
+        assert_eq!(positions(&store.list_runs().await.unwrap()[0]), positions(&gap));
+
+        let duplicate = r#"{"name":"t","jobs":[{"id":"1","command":"a"},{"id":"1","command":"b"}]}"#;
+        for saved in [None, Some("bad json"), Some(duplicate)] {
+            sqlx::query("UPDATE runs SET spec_json = ?").bind(saved)
+                .execute(&store.pool).await.unwrap();
+            let row = store.get_run(&id).await.unwrap().unwrap();
+            assert_eq!(row.jobs.len(), 2);
+            assert!(row.jobs.iter().all(|job| job.position.is_none()));
+            assert_eq!(positions(&store.list_runs().await.unwrap()[0]), positions(&row));
+        }
+        let spec = spec::parse("name: t\njobs:\n  - id: '1'\n    command: 'true'\n").unwrap();
+        store.upsert_run(&WorkflowRun::new("other".into(), 0, spec, 0)).await.unwrap();
+        let runs = store.list_runs().await.unwrap();
+        let other = runs.iter().find(|run| run.run_id == "other").unwrap();
+        assert_eq!(positions(other), [("1".into(), Some(1))]);
+        let original = runs.iter().find(|run| run.run_id == id).unwrap();
+        assert!(original.jobs.iter().all(|job| job.position.is_none()));
+
         store.pool.close().await;
         std::fs::remove_file(path).unwrap();
     }
