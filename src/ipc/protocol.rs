@@ -110,8 +110,13 @@ pub struct RunSummary {
 #[derive(Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct JobDetail {
+    pub position:   Option<usize>, // same saved declaration position as in JobSummary
     pub job_id:     String,
     pub state:      String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node:       Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_indices: Option<Vec<u32>>,
     pub exit_code:  Option<i64>,
     pub started_at: Option<String>,
     pub ended_at:   Option<String>,
@@ -257,6 +262,9 @@ mod tests {
         let detail: JobDetail = serde_json::from_str(json).unwrap();
         assert_eq!(detail.job_id, "train");
         assert_eq!(detail.state, "Running");
+        assert_eq!(detail.position, None);
+        assert_eq!(detail.node, None);
+        assert_eq!(detail.gpu_indices, None);
         assert_eq!(detail.exit_code, None);
         assert_eq!(detail.log_path, None);
     }

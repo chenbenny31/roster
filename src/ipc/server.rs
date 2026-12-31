@@ -274,6 +274,39 @@ async fn handle_cancel(state: Arc<DaemonState>, run_id: String) -> Response {
     Response::Cancelled { run_id, stopped, waiting, errors }
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn status_pairs_placement_with_the_declared_job() {
+    use crate::resource::discovery::SystemResources;
+    use crate::resource::pool::{Allocation, GpuAllocation};
+    use crate::store::RunStore;
+    use crate::workflow::model::Execution;
+
+    let path = std::env::temp_dir().join(format!("roster-status-{}.db", uuid::Uuid::new_v4()));
+    let store = RunStore::open(&path).await.unwrap();
+    let spec = spec::parse("name: t\njobs:\n  - id: train\n    command: 'true'\n  - id: eval\n    command: 'true'\n").unwrap();
+    let mut run = WorkflowRun::new("run-1".into(), 0, spec, 0);
+    let seq = store.upsert_run(&run).await.unwrap();
+    let job = run.jobs.get_mut("train").unwrap();
+    job.state = JobState::Running;
+    let gpus = vec![GpuAllocation { index: 3, vram_mb: 8192 }];
+    let allocation = Allocation { cpu: 1, memory_mb: 64, gpus };
+    job.executions.push(Execution { node: 0, allocation, handle: None });
+    store.upsert_job("run-1", job, Some("gpu-a")).await.unwrap();
+
+    let resources = SystemResources { cpu_cores: 1, memory_mb: 64, gpus: vec![] };
+    let (state, _) = DaemonState::new(resources, vec![], vec![], store);
+    let reply = dispatch(Request::Status { run_id: seq.to_string() }, state).await;
+    let Response::StatusResult { run } = reply else { panic!("expected run details") };
+    let [train, eval] = run.jobs.as_slice() else { panic!("expected both jobs") };
+    assert_eq!((train.job_id.as_str(), train.position), ("train", Some(1)));
+    assert_eq!(train.node.as_deref(), Some("gpu-a"));
+    assert_eq!(train.gpu_indices.as_deref(), Some(&[3][..]));
+    assert_eq!((eval.job_id.as_str(), eval.position), ("eval", Some(2)));
+    assert!(eval.node.is_none() && eval.gpu_indices.is_none());
+    std::fs::remove_file(path).unwrap();
+}
+
 /// Dispatch a parsed request to appropriate handler
 async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
     match request {
@@ -310,9 +343,13 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     workflow_name: run_row.workflow_name,
                     status: run_row.status,
                     created_at: run_row.created_at,
-                    jobs: job_rows.into_iter().map(|j| JobDetail {
+                    // run_snapshot builds one detail per summary, in the same order.
+                    jobs: job_rows.into_iter().zip(run_row.jobs).map(|(j, summary)| JobDetail {
+                        position: summary.position,
                         job_id: j.job_id,
                         state: j.state,
+                        node: summary.node,
+                        gpu_indices: summary.gpu_indices,
                         exit_code: j.exit_code,
                         started_at: j.started_at,
                         ended_at: j.ended_at,
