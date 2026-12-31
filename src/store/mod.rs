@@ -1,6 +1,6 @@
 use std::path::Path;
 use chrono::Utc;
-use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteRow};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 
 use crate::resource::pool::{Allocation, Holder};
@@ -28,7 +28,14 @@ pub struct RunStore {
     pool: SqlitePool,
 }
 
-/// Flatten run row returned from SELECT queries, `status` is computed at read time
+/// One job in the run overview. Keep the stored state for display.
+#[derive(Debug)]
+pub struct JobSummary {
+    pub job_id: String,
+    pub state:  String,
+}
+
+/// A run and its jobs, with status computed at read time
 #[derive(Debug)]
 pub struct RunRow {
     pub seq_id:        i64, // SQLite rowid for read-only shortcuts. May be reused.
@@ -36,6 +43,7 @@ pub struct RunRow {
     pub workflow_name: String,
     pub status:        String,
     pub created_at:    String,
+    pub jobs:          Vec<JobSummary>,
 }
 
 /// Flatten job row return from SELECT queries
@@ -287,7 +295,7 @@ impl RunStore {
     /// List all runs ordered by creation time descending, with status derived from each run's job
     pub async fn list_runs(&self) -> anyhow::Result<Vec<RunRow>> {
         let rows = sqlx::query(
-            "SELECT r.rowid AS seq_id, r.run_id, r.workflow_name, r.created_at, j.state AS job_state
+            "SELECT r.rowid AS seq_id, r.run_id, r.workflow_name, r.created_at, j.job_id, j.state AS job_state
              FROM runs r
              LEFT JOIN jobs j on j.run_id = r.run_id
              ORDER BY r.created_at DESC, r.run_id",
@@ -302,7 +310,6 @@ impl RunStore {
             let run_id: String = row.get("run_id");
             let workflow_name: String = row.get("workflow_name");
             let created_at: String = row.get("created_at");
-            let job_state: Option<String> = row.get("job_state");
 
             let is_new_run = current.as_ref().map(|acc| acc.run_id != run_id).unwrap_or(true);
 
@@ -311,12 +318,10 @@ impl RunStore {
                     result.push(finished.into_run_row());
                 }
                 let seq_id = row.get("seq_id");
-                current = Some(RunAccumulator { seq_id, run_id, workflow_name, created_at, job_states: Vec::new() });
+                current = Some(RunAccumulator { seq_id, run_id, workflow_name, created_at, jobs: Vec::new() });
             }
 
-            if let Some(state_str) = job_state {
-                current.as_mut().unwrap().push_state(&state_str);
-            }
+            current.as_mut().unwrap().push_job(&row);
         }
 
         if let Some(finished) = current.take() {
@@ -367,7 +372,7 @@ impl RunStore {
     /// Get a single run by ID, return None if not found
     pub async fn get_run(&self, run_id: &str) -> anyhow::Result<Option<RunRow>> {
         let rows = sqlx::query(
-            "SELECT r.rowid AS seq_id, r.run_id, r.workflow_name, r.created_at, j.state AS job_state
+            "SELECT r.rowid AS seq_id, r.run_id, r.workflow_name, r.created_at, j.job_id, j.state AS job_state
              FROM runs r
              LEFT JOIN jobs j on j.run_id = r.run_id
              WHERE r.run_id = ?",
@@ -388,14 +393,11 @@ impl RunStore {
             run_id: run_id.to_string(),
             workflow_name,
             created_at,
-            job_states: Vec::new(),
+            jobs: Vec::new(),
         };
 
         for row in &rows {
-            let job_state: Option<String> = row.get("job_state");
-            if let Some(state_str) = job_state {
-                accumulator.push_state(&state_str);
-            }
+            accumulator.push_job(row);
         }
 
         Ok(Some(accumulator.into_run_row()))
@@ -443,33 +445,37 @@ struct RunAccumulator {
     run_id:         String,
     workflow_name:  String,
     created_at:     String,
-    job_states:     Vec<JobState>,
+    jobs:           Vec<JobSummary>,
 }
 
 impl RunAccumulator {
-    /// Parse and record one job's state string
-    fn push_state(&mut self, state_str: &str) {
-        match JobState::from_str(state_str) {
-            Some(state) => self.job_states.push(state),
-            None => {
-                tracing::warn!(
-                    run_id = %self.run_id,
-                    state = %state_str,
-                    "unparseable job state in SQL row, treating as Failed"
-                );
-                self.job_states.push(JobState::Failed);
-            }
+    fn push_job(&mut self, row: &SqliteRow) {
+        // A LEFT JOIN returns a null state for a run without jobs.
+        if let Some(state) = row.get::<Option<String>, _>("job_state") {
+            self.jobs.push(JobSummary { job_id: row.get("job_id"), state });
         }
     }
 
     fn into_run_row(self) -> RunRow {
-        let status = derive_run_state(self.job_states.into_iter()).as_str().to_string();
+        let states = self.jobs.iter().map(|job| {
+            JobState::from_str(&job.state).unwrap_or_else(|| {
+                tracing::warn!(
+                    run_id = %self.run_id,
+                    job_id = %job.job_id,
+                    state = %job.state,
+                    "unparseable job state in SQL row, treating as Failed"
+                );
+                JobState::Failed
+            })
+        });
+        let status = derive_run_state(states).as_str().to_string();
         RunRow {
             seq_id:        self.seq_id,
             run_id:        self.run_id,
             workflow_name: self.workflow_name,
             status,
             created_at:    self.created_at,
+            jobs:          self.jobs,
         }
     }
 }
@@ -502,6 +508,15 @@ mod tests {
         done.state = JobState::Succeeded;
         store.upsert_job("run-1", done, None).await.unwrap();
 
+        let runs = store.list_runs().await.unwrap();
+        let detail = store.get_run("run-1").await.unwrap().unwrap();
+        for row in [&runs[0], &detail] {
+            assert_eq!(row.status, "Running");
+            assert_eq!(row.jobs.len(), 2);
+            assert!(row.jobs.iter().any(|j| j.job_id == "train" && j.state == "Running"));
+            assert!(row.jobs.iter().any(|j| j.job_id == "done" && j.state == "Succeeded"));
+        }
+
         let saved = store.unfinished_runs().await.unwrap();
         assert_eq!(saved.len(), 1);
         let spec: WorkflowSpec = serde_json::from_str(saved[0].spec_json.as_deref().unwrap()).unwrap();
@@ -514,6 +529,19 @@ mod tests {
         store.interrupt("run-1", "train").await.unwrap();
         assert!(store.unfinished_runs().await.unwrap().is_empty());
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn an_unknown_job_state_is_preserved_even_when_the_run_fails() {
+        let row = RunAccumulator {
+            seq_id: 1,
+            run_id: "run-1".into(),
+            workflow_name: "test".into(),
+            created_at: "2026-01-01".into(),
+            jobs: vec![JobSummary { job_id: "train".into(), state: "Unrecognized".into() }],
+        }.into_run_row();
+        assert_eq!(row.status, "Failed");
+        assert_eq!(row.jobs[0].state, "Unrecognized");
     }
 
     #[tokio::test]
@@ -529,6 +557,7 @@ mod tests {
         let runs = store.list_runs().await.unwrap();
         assert_eq!(runs.len(), 2);
         assert_eq!((runs[0].seq_id, runs[1].seq_id), (7, 42));
+        assert!(runs.iter().all(|run| run.jobs.is_empty()));
         assert_eq!(store.read_run_id("42".into()).await.unwrap(), "old");
         assert!(store.read_log_ids("42".into(), "1".into()).await.is_err());
         assert_eq!(store.read_run_id("new".into()).await.unwrap(), "new");
