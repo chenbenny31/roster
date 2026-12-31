@@ -396,9 +396,15 @@ impl RunStore {
 
     /// Get a single run by ID, return None if not found
     pub async fn get_run(&self, run_id: &str) -> anyhow::Result<Option<RunRow>> {
+        Ok(self.run_snapshot(run_id).await?.map(|(run, _)| run))
+    }
+
+    /// Derive the run state and the ordered job details from the same read transaction.
+    pub(crate) async fn run_snapshot(&self, run_id: &str) -> anyhow::Result<Option<(RunRow, Vec<JobRow>)>> {
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
-            "SELECT r.rowid AS seq_id, r.run_id, r.workflow_name, r.created_at, j.job_id, j.state AS job_state, j.node, j.allocation
+            "SELECT r.rowid AS seq_id, r.run_id, r.workflow_name, r.created_at, j.job_id, j.state AS job_state,
+                    j.node, j.allocation, j.exit_code, j.started_at, j.ended_at, j.log_path, j.reason
              FROM runs r
              LEFT JOIN jobs j on j.run_id = r.run_id
              WHERE r.run_id = ? ORDER BY j.job_id",
@@ -419,35 +425,51 @@ impl RunStore {
         tx.commit().await?;
 
         let mut accumulator = RunAccumulator::new(&rows[0]);
+        let mut by_id = HashMap::with_capacity(rows.len());
         for row in &rows {
             accumulator.push_job(row);
+            if let Some(id) = row.get::<Option<&str>, _>("job_id") {
+                by_id.insert(id, row);
+            }
         }
 
         let mut run = accumulator.into_run_row();
         run.order_jobs(&saved);
-        Ok(Some(run))
+        let mut jobs = Vec::with_capacity(run.jobs.len());
+        for job in &run.jobs {
+            let row = by_id.get(job.job_id.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing detail for job '{}'", job.job_id))?;
+            jobs.push(JobRow::from_row(row)?);
+        }
+        Ok(Some((run, jobs)))
     }
 
     /// List all jobs for a run ordered by job_id
     pub async fn list_jobs(&self, run_id: &str) -> anyhow::Result<Vec<JobRow>> {
         let rows = sqlx::query(
-            "SELECT run_id, job_id, state, exit_code, started_at, ended_at, log_path, reason
+            "SELECT run_id, job_id, state AS job_state, exit_code, started_at, ended_at, log_path, reason
              FROM jobs WHERE run_id = ? ORDER BY job_id",
         )
         .bind(run_id)
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows.into_iter().map(|row| JobRow {
-            run_id: row.get("run_id"),
-            job_id: row.get("job_id"),
-            state: row.get("state"),
-            exit_code: row.get("exit_code"),
-            started_at: row.get("started_at"),
-            ended_at: row.get("ended_at"),
-            log_path: row.get("log_path"),
-            reason: row.get("reason"),
-        }).collect())
+        rows.iter().map(JobRow::from_row).collect()
+    }
+}
+
+impl JobRow {
+    fn from_row(row: &SqliteRow) -> anyhow::Result<Self> {
+        Ok(Self {
+            run_id: row.try_get("run_id")?,
+            job_id: row.try_get("job_id")?,
+            state: row.try_get("job_state")?,
+            exit_code: row.try_get("exit_code")?,
+            started_at: row.try_get("started_at")?,
+            ended_at: row.try_get("ended_at")?,
+            log_path: row.try_get("log_path")?,
+            reason: row.try_get("reason")?,
+        })
     }
 }
 
@@ -643,7 +665,15 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         store.upsert_run(&WorkflowRun::new(id.clone(), 0, spec, 0)).await.unwrap();
 
-        let detail = store.get_run(&id).await.unwrap().unwrap();
+        sqlx::query("UPDATE jobs SET state = 'Failed', exit_code = 11 WHERE job_id = 'z'")
+            .execute(&store.pool).await.unwrap();
+        let (detail, jobs) = store.run_snapshot(&id).await.unwrap().unwrap();
+        assert_eq!(detail.status, "Failed");
+        assert_eq!(jobs[0].job_id, "z");
+        assert_eq!(jobs[0].state, detail.jobs[0].state);
+        assert_eq!(jobs[0].exit_code, Some(11));
+        assert_eq!(jobs[1].job_id, "1");
+        assert_eq!(jobs[1].exit_code, None);
         let positions = |row: &RunRow| row.jobs.iter()
             .map(|j| (j.job_id.clone(), j.position)).collect::<Vec<_>>();
         assert_eq!(positions(&detail), [("z".into(), Some(1)), ("1".into(), Some(2))]);

@@ -298,14 +298,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 Ok(id) => id,
                 Err(error) => return Response::Error { message: error.to_string() },
             };
-            let run_row = match state.store.get_run(&run_id).await {
+            let (run_row, job_rows) = match state.store.run_snapshot(&run_id).await {
                 Err(error) => return Response::Error { message: format!("db error: {}", error) },
                 Ok(None) => return Response::Error { message: format!("run '{}' not found", run_id) },
-                Ok(Some(r)) => r,
-            };
-            let job_rows = match state.store.list_jobs(&run_id).await {
-                Err(error) => return Response::Error { message: format!("db error: {}", error) },
-                Ok(rows) => rows,
+                Ok(Some(snapshot)) => snapshot,
             };
             Response::StatusResult {
                 run: RunDetail {
