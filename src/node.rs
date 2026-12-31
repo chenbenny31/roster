@@ -69,8 +69,8 @@ impl Node {
 pub enum NodeState {
     Online,
     TunnelDown(String),      // ssh exited or its local socket is missing; ssh's own error is in daemon.log
-    DaemonDown,              // the node is reachable but nothing answers on the daemon's socket
-    NoReply,                 // a request went out and nothing came back in 3 s: network stalled or daemon hung
+    DaemonDown,              // the health exchange failed or returned an unexpected reply
+    NoReply,                 // the health check timed out
     VersionMismatch(String), // the node daemon runs another roster version, so nothing is launched there
 }
 
@@ -85,8 +85,8 @@ impl fmt::Display for NodeState {
         match self {
             NodeState::Online                  => write!(f, "online"),
             NodeState::TunnelDown(reason)      => write!(f, "ssh tunnel down: {}", reason),
-            NodeState::DaemonDown              => write!(f, "node reachable, roster daemon not running"),
-            NodeState::NoReply                 => write!(f, "no reply in 3 s (network stalled or daemon hung)"),
+            NodeState::DaemonDown              => write!(f, "Unreachable (health check failed)"),
+            NodeState::NoReply                 => write!(f, "Unreachable (no reply in 3 s)"),
             NodeState::VersionMismatch(reason) => write!(f, "version mismatch: {}", reason),
         }
     }
@@ -300,7 +300,7 @@ impl Tunnel {
         };
         let info = match timeout(Duration::from_secs(3), client::exchange(stream, Request::Info)).await {
             Ok(Ok(Response::Info(info))) => info,
-            // ssh resets the connection at once when nothing listens on the node's socket
+            // A failed exchange cannot tell us whether the daemon stopped.
             Ok(Ok(_)) | Ok(Err(_)) => return (NodeState::DaemonDown, None),
             Err(_elapsed) => return (NodeState::NoReply, None),
         };
@@ -409,6 +409,12 @@ mod tests {
             assert!(load(&path).is_err(), "{}", yaml);
             std::fs::remove_file(&path).unwrap();
         }
+    }
+
+    #[test]
+    fn failed_health_checks_do_not_claim_the_daemon_stopped() {
+        assert_eq!(NodeState::DaemonDown.to_string(), "Unreachable (health check failed)");
+        assert_eq!(NodeState::NoReply.to_string(), "Unreachable (no reply in 3 s)");
     }
 
     #[test]
