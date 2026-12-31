@@ -11,6 +11,8 @@ use nix::unistd::Pid;
 use tokio::net::UnixStream;
 use tokio::time::{sleep, Duration, Instant};
 use tracing_subscriber::EnvFilter;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use roster::ipc::client;
 use roster::ipc::protocol::{parse_cancel_id, NodeInfo, NodeStatus, Request, Response, RunSummary};
@@ -224,7 +226,7 @@ async fn main() -> anyhow::Result<()> {
                 None => Request::Ps,
             };
             match client::send(request).await? {
-                Response::PsResult { runs } => write_runs(std::io::stdout().lock(), runs)?,
+                Response::PsResult { runs } => write_runs(std::io::stdout().lock(), runs, stdout_columns())?,
                 reply @ Response::StatusResult { .. } => println!("{:?}", reply),
                 Response::Error { message } => bail!("{}", message),
                 other => bail!("unexpected reply: {:?}", other),
@@ -495,15 +497,60 @@ async fn stop(force: bool) -> anyhow::Result<()> {
 }
 
 fn status_cell(value: &str) -> String {
-    let text = value.replace(char::is_control, "?");
-    if text.chars().count() > 24 {
-        text.chars().take(23).chain(['…']).collect()
-    } else {
-        text
-    }
+    value.replace(char::is_control, "?")
 }
 
-fn write_runs(mut out: impl std::io::Write, runs: Vec<RunSummary>) -> std::io::Result<()> {
+/// Pad or shorten to terminal columns without splitting a grapheme.
+fn column(value: &str, width: usize) -> String {
+    let cells = value.width();
+    if cells <= width {
+        return format!("{value}{}", " ".repeat(width - cells));
+    }
+    if width == 0 {
+        return String::new();
+    }
+
+    let mut left = width - 1; // reserve the ellipsis
+    let mut text = String::new();
+    for part in value.graphemes(true) {
+        let n = part.width();
+        if n > left { break; }
+        text.push_str(part);
+        left -= n;
+    }
+    format!("{text}…{}", " ".repeat(left))
+}
+
+fn stdout_columns() -> Option<usize> {
+    if !std::io::stdout().is_terminal() {
+        return None;
+    }
+    let mut size = libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: TIOCGWINSZ writes a winsize to this live, exclusively borrowed value.
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+    Some(if rc == 0 && size.ws_col > 0 { usize::from(size.ws_col) } else { 80 })
+}
+
+fn write_placement(out: &mut impl std::io::Write, node: &str, gpu: &str, limit: usize) -> std::io::Result<()> {
+    let line = format!("  NODE  {node}  GPU  {gpu}");
+    if line.width() <= limit {
+        return writeln!(out, "{line}");
+    }
+
+    let room = limit.saturating_sub(8);
+    writeln!(out, "  NODE  {}", column(node, node.width().min(room)).trim_end())?;
+    let mut line = String::from("  GPU   ");
+    for token in gpu.split_inclusive(',') {
+        if line.len() > 8 && line.len() + token.len() > limit {
+            writeln!(out, "{line}")?;
+            line = "        ".into();
+        }
+        line.push_str(token);
+    }
+    writeln!(out, "{line}")
+}
+
+fn write_runs(mut out: impl std::io::Write, runs: Vec<RunSummary>, columns: Option<usize>) -> std::io::Result<()> {
     if runs.is_empty() {
         return writeln!(out, "No runs yet.");
     }
@@ -531,11 +578,38 @@ fn write_runs(mut out: impl std::io::Write, runs: Vec<RunSummary>) -> std::io::R
         }
     }
 
-    let width = |i: usize| rows.iter().map(|row| row[i].chars().count()).max().unwrap();
-    let (ids, names, states) = (width(0), width(1), width(2));
-    let (nodes, gpus) = (width(3), width(4));
-    for [id, name, state, node, gpu, uuid] in rows {
-        writeln!(out, "{id:<ids$}  {name:<names$}  {state:<states$}  {node:<nodes$}  {gpu:<gpus$}  {uuid}")?;
+    let limit = columns.unwrap_or(usize::MAX);
+    let mut widths: [usize; 6] = std::array::from_fn(|i| rows.iter().map(|r| r[i].width()).max().unwrap());
+    let names = widths[1];
+    widths[1] = names.min(8);
+    let mut visible = 0;
+    // Try all columns, then move UUID below, then move NODE and GPU too.
+    for count in [6, 5, 3] {
+        let needed = widths[..count].iter().sum::<usize>() + 2 * (count - 1);
+        if needed <= limit {
+            widths[1] = names.min(widths[1] + (limit - needed));
+            visible = count;
+            break;
+        }
+    }
+
+    for (i, row) in rows.into_iter().enumerate() {
+        let [id, name, state, node, gpu, uuid] = &row;
+        if visible == 0 {
+            if i == 0 { continue; }
+            writeln!(out, "{id}\n{state}\n{}", column(name, name.width().min(limit)).trim_end())?;
+        } else {
+            let cells: Vec<_> = (0..visible).map(|j| column(&row[j], widths[j])).collect();
+            writeln!(out, "{}", cells.join("  ").trim_end())?;
+        }
+        if i == 0 { continue; }
+        if visible < 6 && uuid != "-" {
+            let label = if uuid.width() + 8 <= limit { "  UUID  " } else { "" };
+            writeln!(out, "{label}{uuid}")?;
+        }
+        if visible < 5 && (node != "-" || gpu != "-") {
+            write_placement(&mut out, node, gpu, limit)?;
+        }
     }
     Ok(())
 }
@@ -613,9 +687,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn columns_count_cells_and_keep_graphemes_whole() {
+        assert_eq!(column("训练", 5), "训练 ");
+        assert_eq!(column("训练集", 4), "训… ");
+        assert_eq!(column("e\u{301}val", 2), "e\u{301}…");
+        assert_eq!(column("👩‍🔬abc", 3), "👩‍🔬…");
+        assert_eq!(column("x", 0), "");
+    }
+
+    #[test]
     fn run_overview_preserves_uuids_and_handles_older_daemons() {
         let mut out = Vec::new();
-        write_runs(&mut out, vec![]).unwrap();
+        write_runs(&mut out, vec![], None).unwrap();
         assert_eq!(out, b"No runs yet.\n");
         out.clear();
 
@@ -624,7 +707,7 @@ mod tests {
             seq_id: None, workflow_name: "train\nx".into(),
             status: "Succeeded".into(), run_id: uuid.into(), jobs: Vec::new(),
         };
-        write_runs(&mut out, vec![run]).unwrap();
+        write_runs(&mut out, vec![run], None).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), format!(
             "SeqID  NAME     STATE      NODE  GPU  UUID\n-      train?x  Succeeded  -     -    {uuid}\n"
         ));
@@ -665,7 +748,7 @@ mod tests {
             }],
         };
         let mut out = Vec::new();
-        write_runs(&mut out, vec![past, run]).unwrap();
+        write_runs(&mut out, vec![past, run], None).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), concat!(
             "SeqID    NAME     STATE    NODE   GPU   UUID\n",
             "-        past     Failed   -      -     older\n",
@@ -676,6 +759,32 @@ mod tests {
             "├─ 12/4  legacy   Running  ?      ?     -\n",
             "└─ -     old?job  Pending  -      -     -\n",
         ));
+    }
+
+    #[test]
+    fn narrow_status_keeps_ids_and_placement() {
+        let uuid = "abcd1234-1234-4abc-8123-0123456789ab";
+        let run = || RunSummary {
+            seq_id: Some(12), run_id: uuid.into(), workflow_name: "训练".repeat(10),
+            status: "Running".into(),
+            jobs: vec![roster::store::JobSummary {
+                position: Some(2), job_id: "train".into(), state: "Running".into(),
+                node: Some("gpu-a".into()), gpu_indices: Some(vec![0, 12]),
+            }],
+        };
+        for width in [120, 80, 64, 40, 36, 32] {
+            let mut out = Vec::new();
+            write_runs(&mut out, vec![run()], Some(width)).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.lines().all(|line| line.width() <= width || line == uuid));
+            for field in [uuid, "12/2", "gpu-a", "0,12", "Running"] {
+                assert!(text.contains(field), "{text}");
+            }
+        }
+
+        let mut out = Vec::new();
+        write_runs(&mut out, vec![run()], None).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains(&run().workflow_name));
     }
 
     #[test]
