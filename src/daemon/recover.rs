@@ -11,7 +11,7 @@ use crate::daemon::DaemonState;
 use crate::executor::shell::ShellExecutor;
 use crate::executor::JobHandle;
 use crate::resource::pool::{Allocation, Holder};
-use crate::store::{JobRow, SavedJob};
+use crate::store::{JobRecord, SavedJob};
 use crate::workflow::model::{Execution, JobInstance, JobState, WorkflowRun};
 use crate::workflow::spec::WorkflowSpec;
 
@@ -86,7 +86,7 @@ async fn reattach(state: &DaemonState, run_id: &str, saved: &SavedJob) -> Option
 }
 
 /// The job's last stored state over the fresh instance built from the spec
-fn restore(job: &mut JobInstance, row: &JobRow) {
+fn restore(job: &mut JobInstance, row: &JobRecord) {
     job.state      = JobState::from_str(&row.state).unwrap_or(JobState::Pending);
     job.exit_code  = row.exit_code.map(|code| code as i32);
     job.started_at = row.started_at.as_deref().and_then(parse_time);

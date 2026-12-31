@@ -18,7 +18,7 @@ pub struct SavedRun {
 
 /// A job's last stored state, and where it ran
 pub struct SavedJob {
-    pub row:        JobRow,
+    pub row:        JobRecord,
     pub node:       Option<String>, // node name while Running
     pub allocation: Option<String>, // JSON of what it held there
 }
@@ -41,9 +41,9 @@ pub struct JobSummary {
     pub gpu_indices: Option<Vec<u32>>, // Some([]) for CPU-only, None if unknown or unassigned
 }
 
-/// A run and its jobs, with status computed at read time
+/// A run read from SQLite. Its status is derived from the job states.
 #[derive(Debug)]
-pub struct RunRow {
+pub struct RunRecord {
     pub seq_id:        i64, // SQLite rowid for read-only shortcuts. May be reused.
     pub run_id:        String,
     pub workflow_name: String,
@@ -52,7 +52,7 @@ pub struct RunRow {
     pub jobs:          Vec<JobSummary>,
 }
 
-impl RunRow {
+impl RunRecord {
     /// Use the same positions as read_log_ids, even when a job row is missing.
     fn order_jobs(&mut self, row: &SqliteRow) {
         let Ok(Some(saved)) = row.try_get::<Option<&str>, _>("spec_json") else {
@@ -76,9 +76,9 @@ impl RunRow {
     }
 }
 
-/// Flatten job row return from SELECT queries
+/// A job's state, timestamps and outcome read from SQLite.
 #[derive(Debug)]
-pub struct JobRow {
+pub struct JobRecord {
     pub run_id:     String,
     pub job_id:     String,
     pub state:      String,
@@ -306,7 +306,7 @@ impl RunStore {
                 jobs: jobs.into_iter().map(|row| SavedJob {
                     node:       row.get("node"),
                     allocation: row.get("allocation"),
-                    row: JobRow {
+                    row: JobRecord {
                         run_id:     row.get("run_id"),
                         job_id:     row.get("job_id"),
                         state:      row.get("state"),
@@ -323,7 +323,7 @@ impl RunStore {
     }
 
     /// Read runs and jobs in one snapshot, then release the read lock before parsing specs.
-    pub async fn list_runs(&self) -> anyhow::Result<Vec<RunRow>> {
+    pub async fn list_runs(&self) -> anyhow::Result<Vec<RunRecord>> {
         let mut tx = self.pool.begin().await?;
         let runs = sqlx::query(
             "SELECT rowid AS seq_id, run_id, workflow_name, created_at, spec_json
@@ -349,7 +349,7 @@ impl RunStore {
 
         let mut result = Vec::with_capacity(runs.len());
         for (accumulator, row) in pending.into_iter().zip(runs) {
-            let mut run = accumulator.into_run_row();
+            let mut run = accumulator.into_run_record();
             run.order_jobs(&row);
             result.push(run);
         }
@@ -395,12 +395,12 @@ impl RunStore {
     }
 
     /// Get a single run by ID, return None if not found
-    pub async fn get_run(&self, run_id: &str) -> anyhow::Result<Option<RunRow>> {
+    pub async fn get_run(&self, run_id: &str) -> anyhow::Result<Option<RunRecord>> {
         Ok(self.run_snapshot(run_id).await?.map(|(run, _)| run))
     }
 
     /// Derive the run state and the ordered job details from the same read transaction.
-    pub(crate) async fn run_snapshot(&self, run_id: &str) -> anyhow::Result<Option<(RunRow, Vec<JobRow>)>> {
+    pub(crate) async fn run_snapshot(&self, run_id: &str) -> anyhow::Result<Option<(RunRecord, Vec<JobRecord>)>> {
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
             "SELECT r.rowid AS seq_id, r.run_id, r.workflow_name, r.created_at, j.job_id, j.state AS job_state,
@@ -433,19 +433,19 @@ impl RunStore {
             }
         }
 
-        let mut run = accumulator.into_run_row();
+        let mut run = accumulator.into_run_record();
         run.order_jobs(&saved);
         let mut jobs = Vec::with_capacity(run.jobs.len());
         for job in &run.jobs {
             let row = by_id.get(job.job_id.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing detail for job '{}'", job.job_id))?;
-            jobs.push(JobRow::from_row(row)?);
+            jobs.push(JobRecord::from_row(row)?);
         }
         Ok(Some((run, jobs)))
     }
 
     /// List all jobs for a run ordered by job_id
-    pub async fn list_jobs(&self, run_id: &str) -> anyhow::Result<Vec<JobRow>> {
+    pub async fn list_jobs(&self, run_id: &str) -> anyhow::Result<Vec<JobRecord>> {
         let rows = sqlx::query(
             "SELECT run_id, job_id, state AS job_state, exit_code, started_at, ended_at, log_path, reason
              FROM jobs WHERE run_id = ? ORDER BY job_id",
@@ -454,11 +454,11 @@ impl RunStore {
         .fetch_all(&self.pool)
         .await?;
 
-        rows.iter().map(JobRow::from_row).collect()
+        rows.iter().map(JobRecord::from_row).collect()
     }
 }
 
-impl JobRow {
+impl JobRecord {
     fn from_row(row: &SqliteRow) -> anyhow::Result<Self> {
         Ok(Self {
             run_id: row.try_get("run_id")?,
@@ -522,7 +522,7 @@ impl RunAccumulator {
         }
     }
 
-    fn into_run_row(self) -> RunRow {
+    fn into_run_record(self) -> RunRecord {
         let states = self.jobs.iter().map(|job| {
             JobState::from_str(&job.state).unwrap_or_else(|| {
                 tracing::warn!(
@@ -535,7 +535,7 @@ impl RunAccumulator {
             })
         });
         let status = derive_run_state(states).as_str().to_string();
-        RunRow {
+        RunRecord {
             seq_id:        self.seq_id,
             run_id:        self.run_id,
             workflow_name: self.workflow_name,
@@ -624,7 +624,7 @@ mod tests {
                 position: None, job_id: "train".into(), state: "Unrecognized".into(),
                 node: None, gpu_indices: None,
             }],
-        }.into_run_row();
+        }.into_run_record();
         assert_eq!(row.status, "Failed");
         assert_eq!(row.jobs[0].state, "Unrecognized");
     }
@@ -674,7 +674,7 @@ mod tests {
         assert_eq!(jobs[0].exit_code, Some(11));
         assert_eq!(jobs[1].job_id, "1");
         assert_eq!(jobs[1].exit_code, None);
-        let positions = |row: &RunRow| row.jobs.iter()
+        let positions = |row: &RunRecord| row.jobs.iter()
             .map(|j| (j.job_id.clone(), j.position)).collect::<Vec<_>>();
         assert_eq!(positions(&detail), [("z".into(), Some(1)), ("1".into(), Some(2))]);
         assert_eq!(positions(&store.list_runs().await.unwrap()[0]), positions(&detail));
