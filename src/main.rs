@@ -508,10 +508,10 @@ fn write_runs(mut out: impl std::io::Write, runs: Vec<RunSummary>) -> std::io::R
         return writeln!(out, "No runs yet.");
     }
 
-    let mut rows = vec![["SeqID".into(), "NAME".into(), "STATE".into(), "UUID".into()]];
+    let mut rows = vec![["SeqID".into(), "NAME".into(), "STATE".into(), "NODE".into(), "GPU".into(), "UUID".into()]];
     for run in runs {
         let id = run.seq_id.map_or_else(|| "-".into(), |n| n.to_string());
-        rows.push([id, status_cell(&run.workflow_name), status_cell(&run.status), run.run_id]);
+        rows.push([id, status_cell(&run.workflow_name), status_cell(&run.status), "-".into(), "-".into(), run.run_id]);
 
         let count = run.jobs.len();
         for (i, job) in run.jobs.into_iter().enumerate() {
@@ -520,14 +520,22 @@ fn write_runs(mut out: impl std::io::Write, runs: Vec<RunSummary>) -> std::io::R
                 (Some(n), Some(pos)) => format!("{branch} {n}/{pos}"),
                 _ => format!("{branch} -"),
             };
-            rows.push([id, status_cell(&job.job_id), status_cell(&job.state), "-".into()]);
+            let missing = if job.state == "Running" { "?" } else { "-" };
+            let node = status_cell(job.node.as_deref().unwrap_or(missing));
+            let gpu = match job.gpu_indices.as_deref() {
+                None => missing.into(),
+                Some([]) => "-".into(),
+                Some(ids) => ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","),
+            };
+            rows.push([id, status_cell(&job.job_id), status_cell(&job.state), node, gpu, "-".into()]);
         }
     }
 
     let width = |i: usize| rows.iter().map(|row| row[i].chars().count()).max().unwrap();
     let (ids, names, states) = (width(0), width(1), width(2));
-    for [id, name, state, uuid] in rows {
-        writeln!(out, "{id:<ids$}  {name:<names$}  {state:<states$}  {uuid}")?;
+    let (nodes, gpus) = (width(3), width(4));
+    for [id, name, state, node, gpu, uuid] in rows {
+        writeln!(out, "{id:<ids$}  {name:<names$}  {state:<states$}  {node:<nodes$}  {gpu:<gpus$}  {uuid}")?;
     }
     Ok(())
 }
@@ -618,7 +626,7 @@ mod tests {
         };
         write_runs(&mut out, vec![run]).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), format!(
-            "SeqID  NAME     STATE      UUID\n-      train?x  Succeeded  {uuid}\n"
+            "SeqID  NAME     STATE      NODE  GPU  UUID\n-      train?x  Succeeded  -     -    {uuid}\n"
         ));
     }
 
@@ -630,24 +638,43 @@ mod tests {
             seq_id: Some(12), workflow_name: "train".into(),
             status: "Running".into(), run_id: "uuid".into(),
             jobs: vec![
-                JobSummary { position: Some(2), job_id: "eval".into(), state: "Running".into() },
-                JobSummary { position: None, job_id: "old\njob".into(), state: "Pending".into() },
+                JobSummary {
+                    position: Some(2), job_id: "eval".into(), state: "Running".into(),
+                    node: Some("gpu-a".into()), gpu_indices: Some(vec![0, 12]),
+                },
+                JobSummary {
+                    position: Some(3), job_id: "cpu".into(), state: "Running".into(),
+                    node: Some("local".into()), gpu_indices: Some(vec![]),
+                },
+                JobSummary {
+                    position: Some(4), job_id: "legacy".into(), state: "Running".into(),
+                    node: None, gpu_indices: None,
+                },
+                JobSummary {
+                    position: None, job_id: "old\njob".into(), state: "Pending".into(),
+                    node: None, gpu_indices: None,
+                },
             ],
         };
         let past = RunSummary {
             seq_id: None, workflow_name: "past".into(),
             status: "Failed".into(), run_id: "older".into(),
-            jobs: vec![JobSummary { position: Some(1), job_id: "step".into(), state: "Failed".into() }],
+            jobs: vec![JobSummary {
+                position: Some(1), job_id: "step".into(), state: "Failed".into(),
+                node: None, gpu_indices: None,
+            }],
         };
         let mut out = Vec::new();
         write_runs(&mut out, vec![past, run]).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), concat!(
-            "SeqID    NAME     STATE    UUID\n",
-            "-        past     Failed   older\n",
-            "└─ -     step     Failed   -\n",
-            "12       train    Running  uuid\n",
-            "├─ 12/2  eval     Running  -\n",
-            "└─ -     old?job  Pending  -\n",
+            "SeqID    NAME     STATE    NODE   GPU   UUID\n",
+            "-        past     Failed   -      -     older\n",
+            "└─ -     step     Failed   -      -     -\n",
+            "12       train    Running  -      -     uuid\n",
+            "├─ 12/2  eval     Running  gpu-a  0,12  -\n",
+            "├─ 12/3  cpu      Running  local  -     -\n",
+            "├─ 12/4  legacy   Running  ?      ?     -\n",
+            "└─ -     old?job  Pending  -      -     -\n",
         ));
     }
 

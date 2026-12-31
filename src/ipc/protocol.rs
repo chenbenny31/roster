@@ -199,7 +199,10 @@ mod tests {
     #[test]
     fn overview_keeps_the_saved_job_position() {
         let run = RunSummary {
-            jobs: vec![JobSummary { position: Some(2), job_id: "eval".into(), state: "Pending".into() }],
+            jobs: vec![JobSummary {
+                position: Some(2), job_id: "eval".into(), state: "Running".into(),
+                node: Some("gpu-a".into()), gpu_indices: Some(vec![0]),
+            }],
             ..RunSummary::default()
         };
         let reply = round_trip_response(Response::PsResult { runs: vec![run] });
@@ -207,7 +210,14 @@ mod tests {
         let job = &runs[0].jobs[0];
         assert_eq!(job.position, Some(2));
         assert_eq!(job.job_id, "eval");
-        assert_eq!(job.state, "Pending");
+        assert_eq!(job.state, "Running");
+        assert_eq!(job.node.as_deref(), Some("gpu-a"));
+        assert_eq!(job.gpu_indices.as_deref(), Some(&[0][..]));
+
+        let old: JobSummary = serde_json::from_str(
+            r#"{"position":2,"job_id":"eval","state":"Running"}"#
+        ).unwrap();
+        assert!(old.node.is_none() && old.gpu_indices.is_none());
     }
 
     #[test]

@@ -35,6 +35,10 @@ pub struct JobSummary {
     pub position: Option<usize>, // one-based, only when declared in the saved workflow
     pub job_id:   String,
     pub state:    String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_indices: Option<Vec<u32>>, // Some([]) for CPU-only, None if unknown or unassigned
 }
 
 /// A run and its jobs, with status computed at read time
@@ -328,7 +332,7 @@ impl RunStore {
         .fetch_all(&mut *tx)
         .await?;
         let jobs = sqlx::query(
-            "SELECT run_id, job_id, state AS job_state FROM jobs ORDER BY run_id, job_id",
+            "SELECT run_id, job_id, state AS job_state, node, allocation FROM jobs ORDER BY run_id, job_id",
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -394,7 +398,7 @@ impl RunStore {
     pub async fn get_run(&self, run_id: &str) -> anyhow::Result<Option<RunRow>> {
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
-            "SELECT r.rowid AS seq_id, r.run_id, r.workflow_name, r.created_at, j.job_id, j.state AS job_state
+            "SELECT r.rowid AS seq_id, r.run_id, r.workflow_name, r.created_at, j.job_id, j.state AS job_state, j.node, j.allocation
              FROM runs r
              LEFT JOIN jobs j on j.run_id = r.run_id
              WHERE r.run_id = ? ORDER BY j.job_id",
@@ -483,7 +487,16 @@ impl RunAccumulator {
     fn push_job(&mut self, row: &SqliteRow) {
         // A LEFT JOIN returns a null state for a run without jobs.
         if let Some(state) = row.get::<Option<String>, _>("job_state") {
-            self.jobs.push(JobSummary { position: None, job_id: row.get("job_id"), state });
+            let (node, gpu_indices) = if state == JobState::Running.as_str() {
+                let node = row.try_get::<Option<String>, _>("node").ok().flatten();
+                let indices = row.try_get::<Option<&str>, _>("allocation").ok().flatten()
+                    .and_then(|json| serde_json::from_str::<Allocation>(json).ok())
+                    .map(|a| a.gpus.into_iter().map(|gpu| gpu.index).collect());
+                (node, indices)
+            } else {
+                (None, None)
+            };
+            self.jobs.push(JobSummary { position: None, job_id: row.get("job_id"), state, node, gpu_indices });
         }
     }
 
@@ -544,7 +557,10 @@ mod tests {
         for row in [&runs[0], &detail] {
             assert_eq!(row.status, "Running");
             assert_eq!(row.jobs.len(), 2);
-            assert!(row.jobs.iter().any(|j| j.job_id == "train" && j.state == "Running"));
+            let train = row.jobs.iter().find(|j| j.job_id == "train").unwrap();
+            assert_eq!(train.state, "Running");
+            assert_eq!(train.node.as_deref(), Some("sim-2"));
+            assert_eq!(train.gpu_indices.as_deref(), Some(&[1][..]));
             assert!(row.jobs.iter().any(|j| j.job_id == "done" && j.state == "Succeeded"));
         }
 
@@ -556,6 +572,19 @@ mod tests {
         assert_eq!(train.node.as_deref(), Some("sim-2"));
         let allocation: Allocation = serde_json::from_str(train.allocation.as_deref().unwrap()).unwrap();
         assert_eq!(allocation.gpus[0].index, 1);
+
+        let cpu = Allocation { gpus: vec![], ..allocation };
+        for (json, expected) in [(serde_json::to_string(&cpu).unwrap(), Some(vec![])), ("bad".into(), None)] {
+            sqlx::query("UPDATE jobs SET allocation = ? WHERE run_id = 'run-1' AND job_id = 'train'")
+                .bind(json).execute(&store.pool).await.unwrap();
+            let row = store.get_run("run-1").await.unwrap().unwrap();
+            assert_eq!(row.jobs[0].gpu_indices, expected);
+        }
+
+        sqlx::query("UPDATE jobs SET node = x'ff', allocation = x'ff' WHERE job_id = 'train'")
+            .execute(&store.pool).await.unwrap();
+        let row = store.get_run("run-1").await.unwrap().unwrap();
+        assert!(row.jobs[0].node.is_none() && row.jobs[0].gpu_indices.is_none());
 
         store.interrupt("run-1", "train").await.unwrap();
         assert!(store.unfinished_runs().await.unwrap().is_empty());
@@ -569,7 +598,10 @@ mod tests {
             run_id: "run-1".into(),
             workflow_name: "test".into(),
             created_at: "2026-01-01".into(),
-            jobs: vec![JobSummary { position: None, job_id: "train".into(), state: "Unrecognized".into() }],
+            jobs: vec![JobSummary {
+                position: None, job_id: "train".into(), state: "Unrecognized".into(),
+                node: None, gpu_indices: None,
+            }],
         }.into_run_row();
         assert_eq!(row.status, "Failed");
         assert_eq!(row.jobs[0].state, "Unrecognized");
