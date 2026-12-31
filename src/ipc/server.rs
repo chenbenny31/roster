@@ -288,6 +288,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         run_id: row.run_id,
                         workflow_name: row.workflow_name,
                         status: row.status,
+                        jobs: row.jobs,
                     }).collect(),
                 },
             }

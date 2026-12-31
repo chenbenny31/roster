@@ -11,6 +11,7 @@ use crate::resource::discovery::SystemResources;
 use crate::resource::health::GpuHealth;
 use crate::resource::pool::{Allocation, Holder};
 use crate::resource::qualify::TestResult;
+use crate::store::JobSummary;
 use crate::workflow::spec::JobSpec;
 
 /// Only the full, hyphenated run UUID is valid for cancellation.
@@ -103,6 +104,7 @@ pub struct RunSummary {
     pub run_id:        String,
     pub workflow_name: String,
     pub status:        String,
+    pub jobs:          Vec<JobSummary>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -195,6 +197,20 @@ mod tests {
     }
 
     #[test]
+    fn overview_keeps_the_saved_job_position() {
+        let run = RunSummary {
+            jobs: vec![JobSummary { position: Some(2), job_id: "eval".into(), state: "Pending".into() }],
+            ..RunSummary::default()
+        };
+        let reply = round_trip_response(Response::PsResult { runs: vec![run] });
+        let Response::PsResult { runs } = reply else { panic!() };
+        let job = &runs[0].jobs[0];
+        assert_eq!(job.position, Some(2));
+        assert_eq!(job.job_id, "eval");
+        assert_eq!(job.state, "Pending");
+    }
+
+    #[test]
     fn log_round_trip() {
         let request = Request::LogTail { run_id: "abc".into(), job_id: "preprocess".into(), bytes: 4096 };
         let Request::LogTail { job_id, bytes, .. } = round_trip_request(request) else { panic!() };
@@ -218,6 +234,7 @@ mod tests {
         let summary: RunSummary = serde_json::from_str(json).unwrap();
         let detail: RunDetail = serde_json::from_str(json).unwrap();
         assert_eq!(summary.seq_id, None);
+        assert!(summary.jobs.is_empty());
         assert_eq!(detail.seq_id, None);
         assert_eq!(detail.run_id, "abc-123");
         assert_eq!(detail.workflow_name, "train");

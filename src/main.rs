@@ -494,6 +494,15 @@ async fn stop(force: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn status_cell(value: &str) -> String {
+    let text = value.replace(char::is_control, "?");
+    if text.chars().count() > 24 {
+        text.chars().take(23).chain(['…']).collect()
+    } else {
+        text
+    }
+}
+
 fn write_runs(mut out: impl std::io::Write, runs: Vec<RunSummary>) -> std::io::Result<()> {
     if runs.is_empty() {
         return writeln!(out, "No runs yet.");
@@ -502,11 +511,17 @@ fn write_runs(mut out: impl std::io::Write, runs: Vec<RunSummary>) -> std::io::R
     let mut rows = vec![["SeqID".into(), "NAME".into(), "STATE".into(), "UUID".into()]];
     for run in runs {
         let id = run.seq_id.map_or_else(|| "-".into(), |n| n.to_string());
-        let mut name = run.workflow_name.replace(char::is_control, "?");
-        if name.chars().count() > 24 {
-            name = name.chars().take(23).chain(['…']).collect();
+        rows.push([id, status_cell(&run.workflow_name), status_cell(&run.status), run.run_id]);
+
+        let count = run.jobs.len();
+        for (i, job) in run.jobs.into_iter().enumerate() {
+            let branch = if i + 1 == count { "└─" } else { "├─" };
+            let id = match (run.seq_id, job.position) {
+                (Some(n), Some(pos)) => format!("{branch} {n}/{pos}"),
+                _ => format!("{branch} -"),
+            };
+            rows.push([id, status_cell(&job.job_id), status_cell(&job.state), "-".into()]);
         }
-        rows.push([id, name, run.status, run.run_id]);
     }
 
     let width = |i: usize| rows.iter().map(|row| row[i].chars().count()).max().unwrap();
@@ -599,11 +614,40 @@ mod tests {
         let uuid = "abcd1234-1234-4abc-8123-0123456789ab";
         let run = RunSummary {
             seq_id: None, workflow_name: "train\nx".into(),
-            status: "Succeeded".into(), run_id: uuid.into(),
+            status: "Succeeded".into(), run_id: uuid.into(), jobs: Vec::new(),
         };
         write_runs(&mut out, vec![run]).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), format!(
             "SeqID  NAME     STATE      UUID\n-      train?x  Succeeded  {uuid}\n"
+        ));
+    }
+
+    #[test]
+    fn overview_uses_saved_positions_even_with_gaps() {
+        use roster::store::JobSummary;
+
+        let run = RunSummary {
+            seq_id: Some(12), workflow_name: "train".into(),
+            status: "Running".into(), run_id: "uuid".into(),
+            jobs: vec![
+                JobSummary { position: Some(2), job_id: "eval".into(), state: "Running".into() },
+                JobSummary { position: None, job_id: "old\njob".into(), state: "Pending".into() },
+            ],
+        };
+        let past = RunSummary {
+            seq_id: None, workflow_name: "past".into(),
+            status: "Failed".into(), run_id: "older".into(),
+            jobs: vec![JobSummary { position: Some(1), job_id: "step".into(), state: "Failed".into() }],
+        };
+        let mut out = Vec::new();
+        write_runs(&mut out, vec![past, run]).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), concat!(
+            "SeqID    NAME     STATE    UUID\n",
+            "-        past     Failed   older\n",
+            "└─ -     step     Failed   -\n",
+            "12       train    Running  uuid\n",
+            "├─ 12/2  eval     Running  -\n",
+            "└─ -     old?job  Pending  -\n",
         ));
     }
 

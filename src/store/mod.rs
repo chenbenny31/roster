@@ -30,7 +30,7 @@ pub struct RunStore {
 }
 
 /// One job in the run overview. Keep the stored state for display.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct JobSummary {
     pub position: Option<usize>, // one-based, only when declared in the saved workflow
     pub job_id:   String,
