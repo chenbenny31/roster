@@ -93,15 +93,14 @@ enum Command {
         #[arg(help = "path to workflow YAML")]
         file: String,
     },
-    /// List active workflow runs
-    Ps,
-    /// Show status of a run
+    /// List runs or inspect one run
     Status {
-        #[arg(help = "run id")]
-        id: String,
+        #[arg(value_name = "RUN_ID")]
+        id: Option<String>,
     },
     /// Print the end of a job's log (up to 1 MB), read on the node that ran it
-    Logs {
+    #[command(alias = "logs")]
+    Log {
         #[arg(help = "RUN_ID/JOB_ID")]
         id: String,
     },
@@ -217,34 +216,26 @@ async fn main() -> anyhow::Result<()> {
                 other => bail!("unexpected reply: {:?}", other),
             }
         },
-        Command::Ps => {
-            let response = roster::ipc::client::send(
-                roster::ipc::protocol::Request::Ps
-            ).await?;
-            println!("{:?}", response);
-        },
         Command::Status { id } => {
-            let response = roster::ipc::client::send(
-                roster::ipc::protocol::Request::Status { run_id: id }
-            ).await?;
-            println!("{:?}", response);
-        },
-        Command::Logs { id } => {
-            // id format: <run_id>/<job_id>
-            let parts: Vec<&str> = id.splitn(2, '/').collect();
-            if parts.len() != 2 {
-                anyhow::bail!("logs requires <run_id>/<job_id>");
+            let request = match id {
+                Some(run_id) => Request::Status { run_id },
+                None => Request::Ps,
+            };
+            match client::send(request).await? {
+                Response::Error { message } => bail!("{}", message),
+                reply => println!("{:?}", reply),
             }
-            let response = roster::ipc::client::send(
-                roster::ipc::protocol::Request::Logs {
-                    run_id: parts[0].into(),
-                    job_id: parts[1].into()
-                }
-            ).await?;
-            match response {
-                // a closed pipe, e.g. `roster logs ... | head`, just ends the output
+        },
+        Command::Log { id } => {
+            let (run_id, job_id) = id.split_once('/')
+                .filter(|(run, job)| !run.is_empty() && !job.is_empty())
+                .context("log requires RUN_ID/JOB_ID")?;
+            let request = Request::Logs { run_id: run_id.into(), job_id: job_id.into() };
+            match client::send(request).await? {
+                // A closed pipe, e.g. roster log ... | head, ends the output.
                 Response::Log { text } => { let _ = std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes()); }
-                other => println!("{:?}", other),
+                Response::Error { message } => bail!("{}", message),
+                other => bail!("unexpected reply: {:?}", other),
             }
         },
         Command::Cancel { id } => {
@@ -570,6 +561,23 @@ fn print_node(status: &NodeStatus) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_lists_or_selects_a_run() {
+        let list = Cli::try_parse_from(["roster", "status"]).unwrap();
+        assert!(matches!(list.command, Command::Status { id: None }));
+        let one = Cli::try_parse_from(["roster", "status", "r"]).unwrap();
+        assert!(matches!(one.command, Command::Status { id: Some(id) } if id == "r"));
+        assert!(Cli::try_parse_from(["roster", "ps"]).is_err());
+    }
+
+    #[test]
+    fn log_accepts_both_spellings() {
+        for name in ["log", "logs"] {
+            let cli = Cli::try_parse_from(["roster", name, "r/train"]).unwrap();
+            assert!(matches!(cli.command, Command::Log { id } if id == "r/train"));
+        }
+    }
 
     #[test]
     fn a_period_is_a_whole_number_and_one_unit() {
