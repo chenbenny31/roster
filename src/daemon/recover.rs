@@ -113,14 +113,23 @@ mod tests {
         let store = RunStore::open(&path).await.unwrap();
         let (state, _) = DaemonState::new(resources.clone(), vec![], vec![], store);
         let spec = crate::workflow::spec::parse("name: t\njobs:\n  - id: train\n    command: 'true'\n  - id: eval\n    command: 'true'\n    depends_on: [train]\n").unwrap();
-        let mut run = WorkflowRun::new("r".into(), 0, spec, 0);
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut run = WorkflowRun::new(id.clone(), 0, spec, 0);
         run.jobs.get_mut("train").unwrap().state = JobState::Queued;
         state.store.upsert_run(&run).await.unwrap();
-        state.runs.lock().await.insert("r".into(), run);
+        state.runs.lock().await.insert(id.clone(), run);
 
         let (socket, peer) = tokio::net::UnixStream::pair().unwrap();
         let (reply, ()) = tokio::join!(
-            client::exchange(socket, Request::Cancel { run_id: "r".into() }),
+            client::exchange(socket, Request::Cancel { run_id: "1".into() }),
+            server::handle_connection(peer, state.clone()),
+        );
+        assert!(matches!(reply.unwrap(), Response::Error { message } if message.contains("UUID")));
+        assert!(state.store.cancellation_time(&id).await.unwrap().is_none());
+
+        let (socket, peer) = tokio::net::UnixStream::pair().unwrap();
+        let (reply, ()) = tokio::join!(
+            client::exchange(socket, Request::Cancel { run_id: id.clone() }),
             server::handle_connection(peer, state.clone()),
         );
         assert!(matches!(reply.unwrap(), Response::Cancelled { waiting: 2, .. }));
@@ -130,7 +139,7 @@ mod tests {
         let (state, _) = DaemonState::new(resources, vec![], vec![], store);
         take_back_runs(&state).await.unwrap();
         let runs = state.runs.lock().await;
-        let jobs = &runs["r"].jobs;
+        let jobs = &runs[&id].jobs;
         assert_eq!(jobs["train"].state, JobState::Queued);
         assert_eq!(jobs["eval"].state, JobState::Pending);
         assert!(jobs["train"].cancelling && jobs["eval"].cancelling);

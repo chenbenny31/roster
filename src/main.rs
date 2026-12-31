@@ -13,7 +13,7 @@ use tokio::time::{sleep, Duration, Instant};
 use tracing_subscriber::EnvFilter;
 
 use roster::ipc::client;
-use roster::ipc::protocol::{NodeInfo, NodeStatus, Request, Response};
+use roster::ipc::protocol::{parse_cancel_id, NodeInfo, NodeStatus, Request, Response};
 use roster::node;
 use roster::paths::{daemon_log_path, nodes_path, socket_path, unit_path};
 use roster::resource::discovery::{self, SystemResources};
@@ -107,7 +107,7 @@ enum Command {
     },
     /// Cancel a run
     Cancel {
-        #[arg(help = "run id")]
+        #[arg(value_name = "RUN_UUID", value_parser = parse_cancel_id, help = "Full UUID from 'roster status'")]
         id: String,
     },
 }
@@ -577,6 +577,16 @@ mod tests {
         for name in ["log", "logs"] {
             let cli = Cli::try_parse_from(["roster", name, "r/train"]).unwrap();
             assert!(matches!(cli.command, Command::Log { id } if id == "r/train"));
+        }
+    }
+
+    #[test]
+    fn cancel_requires_the_full_run_uuid() {
+        let id = "abcd1234-1234-4abc-8123-0123456789ab";
+        let cli = Cli::try_parse_from(["roster", "cancel", &id.to_ascii_uppercase()]).unwrap();
+        assert!(matches!(cli.command, Command::Cancel { id: parsed } if parsed == id));
+        for invalid in ["1", "1/2", &id[..8], "12345678901234567890123456789012", "zzzz1234-1234-4abc-8123-0123456789ab"] {
+            assert!(Cli::try_parse_from(["roster", "cancel", invalid]).is_err());
         }
     }
 

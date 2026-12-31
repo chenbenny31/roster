@@ -211,6 +211,10 @@ async fn handle_clear_gpu(state: Arc<DaemonState>, node: Option<String>, gpu: u3
 /// Save the request before replying or sending stops. The scheduler ends waiting jobs
 /// and releases running jobs when they exit.
 async fn handle_cancel(state: Arc<DaemonState>, run_id: String) -> Response {
+    let run_id = match crate::ipc::protocol::parse_cancel_id(&run_id) {
+        Ok(id) => id,
+        Err(message) => return Response::Error { message: message.into() },
+    };
     let mut running: Vec<(String, usize, JobHandle)> = Vec::new(); // (job id, node, handle)
     let mut waiting = 0;
     {

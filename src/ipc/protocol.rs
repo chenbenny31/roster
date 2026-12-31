@@ -13,6 +13,15 @@ use crate::resource::pool::{Allocation, Holder};
 use crate::resource::qualify::TestResult;
 use crate::workflow::spec::JobSpec;
 
+/// Only the full, hyphenated run UUID is valid for cancellation.
+pub fn parse_cancel_id(input: &str) -> Result<String, &'static str> {
+    const INVALID: &str = "cancellation requires the full run UUID shown by 'roster status'";
+    if input.len() != uuid::fmt::Hyphenated::LENGTH {
+        return Err(INVALID);
+    }
+    uuid::Uuid::try_parse(input).map(|id| id.to_string()).map_err(|_| INVALID)
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "type")]
 pub enum Request {
