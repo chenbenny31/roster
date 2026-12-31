@@ -325,6 +325,44 @@ impl RunStore {
         Ok(result)
     }
 
+    /// Expand a read-only shortcut before looking up jobs. Mutations require the original UUID.
+    pub(crate) async fn read_run_id(&self, target: String) -> anyhow::Result<String> {
+        if !target.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(target);
+        }
+        let Some(number) = target.parse::<i64>().ok().filter(|n| *n > 0) else {
+            anyhow::bail!("invalid run number '{}'", target);
+        };
+        sqlx::query_scalar("SELECT run_id FROM runs WHERE rowid = ?")
+            .bind(number)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("run '{}' not found", target))
+    }
+
+    /// Only NUMBER/NUMBER uses declaration order. UUID/JOB_ID always names the job literally.
+    pub(crate) async fn read_log_ids(&self, run: String, job: String) -> anyhow::Result<(String, String)> {
+        let by_position = run.bytes().all(|b| b.is_ascii_digit()) && job.bytes().all(|b| b.is_ascii_digit());
+        let run_id = self.read_run_id(run).await?;
+        if !by_position {
+            return Ok((run_id, job));
+        }
+
+        let saved: Option<String> = sqlx::query_scalar("SELECT spec_json FROM runs WHERE run_id = ?")
+            .bind(&run_id)
+            .fetch_one(&self.pool)
+            .await?;
+        let Some(saved) = saved else {
+            anyhow::bail!("no saved job order, use roster log {}/JOB_ID", run_id);
+        };
+        let spec: crate::workflow::spec::WorkflowSpec = serde_json::from_str(&saved)?;
+        let selected = job.parse::<usize>().ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|index| spec.jobs.get(index))
+            .ok_or_else(|| anyhow::anyhow!("job number '{}' not found in run '{}'", job, run_id))?;
+        Ok((run_id, selected.id.clone()))
+    }
+
     /// Get a single run by ID, return None if not found
     pub async fn get_run(&self, run_id: &str) -> anyhow::Result<Option<RunRow>> {
         let rows = sqlx::query(
@@ -489,9 +527,34 @@ mod tests {
         let runs = store.list_runs().await.unwrap();
         assert_eq!(runs.len(), 2);
         assert_eq!((runs[0].seq_id, runs[1].seq_id), (7, 42));
+        assert_eq!(store.read_run_id("42".into()).await.unwrap(), "old");
+        assert!(store.read_log_ids("42".into(), "1".into()).await.is_err());
+        assert_eq!(store.read_run_id("new".into()).await.unwrap(), "new");
+        for invalid in ["0", "8", "9223372036854775808"] {
+            assert!(store.read_run_id(invalid.into()).await.is_err());
+        }
         for run in runs {
             let detail = store.get_run(&run.run_id).await.unwrap().unwrap();
             assert_eq!(detail.seq_id, run.seq_id);
+        }
+        store.pool.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn numbered_logs_follow_yaml_order_and_uuid_logs_keep_numeric_names() {
+        let path = std::env::temp_dir().join(format!("roster-store-{}.db", uuid::Uuid::new_v4()));
+        let store = RunStore::open(&path).await.unwrap();
+        let spec = spec::parse("name: t\njobs:\n  - id: z\n    command: 'true'\n  - id: '1'\n    command: 'true'\n").unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        store.upsert_run(&WorkflowRun::new(id.clone(), 0, spec, 0)).await.unwrap();
+
+        for (run, job, expected) in [("1", "1", "z"), ("1", "2", "1"), ("1", "z", "z"), (id.as_str(), "1", "1")] {
+            let ids = store.read_log_ids(run.into(), job.into()).await.unwrap();
+            assert_eq!(ids, (id.clone(), expected.into()));
+        }
+        for invalid in ["0", "3", "18446744073709551616"] {
+            assert!(store.read_log_ids("1".into(), invalid.into()).await.is_err());
         }
         store.pool.close().await;
         std::fs::remove_file(path).unwrap();

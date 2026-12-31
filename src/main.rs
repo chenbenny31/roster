@@ -95,13 +95,14 @@ enum Command {
     },
     /// List runs or inspect one run
     Status {
-        #[arg(value_name = "RUN_ID")]
+        #[arg(value_name = "RUN", help = "Run number or UUID")]
         id: Option<String>,
     },
     /// Print the end of a job's log (up to 1 MB), read on the node that ran it
     #[command(alias = "logs")]
     Log {
-        #[arg(help = "RUN_ID/JOB_ID")]
+        #[arg(value_name = "RUN/JOB",
+              help = "Run number/job name or UUID/job name. Use 1/2 for run 1's second job in YAML order")]
         id: String,
     },
     /// Cancel a run
@@ -229,7 +230,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Log { id } => {
             let (run_id, job_id) = id.split_once('/')
                 .filter(|(run, job)| !run.is_empty() && !job.is_empty())
-                .context("log requires RUN_ID/JOB_ID")?;
+                .context("log requires RUN/JOB, e.g. roster log 1/2")?;
             let request = Request::Logs { run_id: run_id.into(), job_id: job_id.into() };
             match client::send(request).await? {
                 // A closed pipe, e.g. roster log ... | head, ends the output.

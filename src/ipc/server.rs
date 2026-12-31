@@ -107,6 +107,10 @@ const LOG_BYTES: u64 = 1 << 20;
 
 /// A job's log, read by the node that ran it, so nobody needs to log in there
 async fn handle_logs(state: Arc<DaemonState>, run_id: String, job_id: String) -> Response {
+    let (run_id, job_id) = match state.store.read_log_ids(run_id, job_id).await {
+        Ok(ids) => ids,
+        Err(error) => return Response::Error { message: error.to_string() },
+    };
     let job_rows = match state.store.list_jobs(&run_id).await {
         Err(error) => return Response::Error { message: format!("db error: {}", error) },
         Ok(rows) => rows,
@@ -284,6 +288,10 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
             }
         },
         Request::Status { run_id } => {
+            let run_id = match state.store.read_run_id(run_id).await {
+                Ok(id) => id,
+                Err(error) => return Response::Error { message: error.to_string() },
+            };
             let run_row = match state.store.get_run(&run_id).await {
                 Err(error) => return Response::Error { message: format!("db error: {}", error) },
                 Ok(None) => return Response::Error { message: format!("run '{}' not found", run_id) },
