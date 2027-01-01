@@ -20,6 +20,7 @@ use roster::node;
 use roster::paths::{daemon_log_path, nodes_path, socket_path, unit_path};
 use roster::resource::discovery::{self, SystemResources};
 use roster::scheduler::QUALIFY_EVERY;
+use roster::workflow::model::JobState;
 
 #[derive(Parser)]
 #[command(name = "roster", about = "GPU-aware workflow scheduler")]
@@ -623,18 +624,17 @@ fn local_time(raw: &str) -> Option<DateTime<Local>> {
 fn status_time(at: Option<DateTime<Local>>, submitted: Option<DateTime<Local>>) -> String {
     let Some(t) = at else { return "?".into() };
     if submitted.is_some_and(|s| s.date_naive() == t.date_naive() && s.offset() == t.offset()) {
-        t.format("%H:%M:%S%.3f").to_string()
+        t.format("%H:%M:%S").to_string()
     } else {
-        t.format("%Y-%m-%d %H:%M:%S%.3f %:z").to_string()
+        t.format("%Y-%m-%d %H:%M:%S %:z").to_string()
     }
 }
 
 fn elapsed(start: Option<DateTime<Local>>, end: Option<DateTime<Local>>) -> String {
     let Some((start, end)) = start.zip(end) else { return "?".into() };
     if end < start { return "?".into(); }
-    let ms = end.timestamp_millis() - start.timestamp_millis();
-    if ms < 1000 { return format!("{ms}ms"); }
-    let s = ms / 1000;
+    let s = (end - start).num_seconds();
+    if s == 0 && end > start { return "<1s".into(); }
     format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
@@ -709,10 +709,15 @@ fn write_run(mut out: impl std::io::Write, run: RunDetail, columns: Option<usize
 {
     let limit = columns.unwrap_or(usize::MAX);
     let submitted = local_time(&run.created_at);
-    write_fields(&mut out, &[
-        format!("Submitted {}", status_time(submitted, None)),
-        format!("Viewed {}", status_time(Some(now), submitted)),
-    ], limit)?;
+    let mut header = vec![format!("Submitted {}", status_time(submitted, None))];
+    // A failed or cancelled run can still have running siblings.
+    let finished = !run.jobs.is_empty() && run.jobs.iter().all(|job| {
+        JobState::from_str(&job.state).is_some_and(|state| state.is_terminal())
+    });
+    if !finished {
+        header.push(format!("Viewed {}", status_time(Some(now), submitted)));
+    }
+    write_fields(&mut out, &header, limit)?;
     writeln!(out)?;
 
     let mut jobs = Vec::new();
@@ -935,7 +940,33 @@ mod tests {
         job.ended_at = Some("2026-12-31T11:59:59.999999Z".into());
         assert_eq!(fields(&job)[2], "Elapsed ?");
         job.ended_at = Some("2026-12-31T12:00:00.125Z".into());
-        assert_eq!(fields(&job)[2], "Elapsed 125ms");
+        assert_eq!(fields(&job)[2], "Elapsed <1s");
+        assert_eq!(elapsed(Some(start), Some(start)), "0:00:00");
+        assert_eq!(elapsed(Some(start), Some(start + TimeDelta::seconds(1))), "0:00:01");
+    }
+
+    #[test]
+    fn viewed_stays_until_every_job_has_ended() {
+        let raw = "2026-12-31T12:00:00.125Z";
+        let now = local_time(raw).unwrap();
+        let header = |sibling: &str| {
+            let run = RunDetail {
+                status: "Failed".into(), created_at: raw.into(),
+                jobs: vec![
+                    JobDetail { state: "Failed".into(), ..Default::default() },
+                    JobDetail { state: sibling.into(), ..Default::default() },
+                ],
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            write_run(&mut out, run, None, now).unwrap();
+            String::from_utf8(out).unwrap().lines().next().unwrap().to_owned()
+        };
+        let submitted = format!("Submitted {}", now.format("%Y-%m-%d %H:%M:%S %:z"));
+        assert_eq!(header("Skipped"), submitted);
+        for state in ["Running", "Queued", "Pending", "Unknown"] {
+            assert_eq!(header(state), format!("{submitted}  Viewed {}", now.format("%H:%M:%S")));
+        }
     }
 
     #[test]
