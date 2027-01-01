@@ -146,10 +146,25 @@ impl RunStore {
         // Existing runs start with NULL in the new cancellation column.
         for (table, column) in [
             ("runs", "spec_json"), ("runs", "cancelled_at"),
-            ("jobs", "node"), ("jobs", "allocation"), ("jobs", "reason"),
+            ("jobs", "node"), ("jobs", "allocation"), ("jobs", "reason"), ("jobs", "job_uuid"),
         ] {
             add_column(&pool, table, column).await?;
         }
+
+        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS jobs_by_uuid ON jobs(job_uuid)")
+            .execute(&pool).await?;
+
+        // Older databases have no UUIDs. Assign them once, before serving requests.
+        let mut tx = pool.begin().await?;
+        let missing = sqlx::query_scalar::<_, i64>("SELECT rowid FROM jobs WHERE job_uuid IS NULL")
+            .fetch_all(&mut *tx).await?;
+        for rowid in missing {
+            sqlx::query("UPDATE jobs SET job_uuid = ? WHERE rowid = ? AND job_uuid IS NULL")
+                .bind(uuid::Uuid::new_v4().to_string())
+                .bind(rowid)
+                .execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
 
         Ok(Self { pool })
     }
@@ -170,7 +185,8 @@ impl RunStore {
         .await?;
 
         for job in run.jobs.values() {
-            Self::write_job(&mut tx, &run.run_id, job, None).await?;
+            let job_uuid = uuid::Uuid::new_v4().to_string();
+            Self::write_job(&mut tx, &run.run_id, job, None, Some(job_uuid)).await?;
         }
         tx.commit().await?;
         Ok(inserted.last_insert_rowid())
@@ -204,25 +220,25 @@ impl RunStore {
     /// A terminal update keeps the last placement for status. Only Running jobs can reclaim it.
     pub async fn upsert_job(&self, run_id: &str, job: &JobInstance, node: Option<&str>) -> anyhow::Result<()> {
         let mut conn = self.pool.acquire().await?;
-        Self::write_job(&mut conn, run_id, job, node).await
+        Self::write_job(&mut conn, run_id, job, node, None).await
     }
 
     async fn write_job(conn: &mut SqliteConnection, run_id: &str, job: &JobInstance,
-                       node: Option<&str>) -> anyhow::Result<()> {
+                       node: Option<&str>, new_uuid: Option<String>) -> anyhow::Result<()> {
         let allocation = match job.executions.first() {
             Some(execution) => Some(serde_json::to_string(&execution.allocation)?),
             None => None,
         };
         sqlx::query(
             "INSERT INTO jobs
-             (run_id, job_id, state, exit_code, started_at, ended_at, log_path, node, allocation, reason)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             (run_id, job_id, state, exit_code, started_at, ended_at, log_path, node, allocation, reason, job_uuid)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(run_id, job_id) DO UPDATE SET
                  state = excluded.state, exit_code = excluded.exit_code,
                  started_at = excluded.started_at, ended_at = excluded.ended_at,
                  log_path = excluded.log_path, reason = excluded.reason,
-                 node = CASE WHEN ?11 THEN jobs.node ELSE excluded.node END,
-                 allocation = CASE WHEN ?11 THEN jobs.allocation ELSE excluded.allocation END",
+                 node = CASE WHEN ?12 THEN jobs.node ELSE excluded.node END,
+                 allocation = CASE WHEN ?12 THEN jobs.allocation ELSE excluded.allocation END",
         )
         .bind(run_id)
         .bind(&job.job_id)
@@ -234,7 +250,8 @@ impl RunStore {
         .bind(node)
         .bind(allocation)
         .bind(&job.reason)
-        .bind(job.state.is_terminal()) // ?11 keeps the node and allocation together
+        .bind(new_uuid) // Only the initial insert assigns a UUID. State updates preserve it.
+        .bind(job.state.is_terminal()) // ?12 keeps the node and allocation together
         .execute(conn)
         .await?;
 
@@ -789,6 +806,56 @@ mod tests {
         assert!(store.get_run("run-1").await.unwrap().is_none());
         assert!(store.list_jobs("run-1").await.unwrap().is_empty());
         std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn job_uuids_survive_state_changes_and_restart() {
+        let path = std::env::temp_dir().join(format!("roster-store-{}.db", uuid::Uuid::new_v4()));
+        let store = RunStore::open(&path).await.unwrap();
+        let spec = spec::parse("name: t\njobs:\n  - id: a\n    command: 'true'\n  - id: b\n    command: 'true'\n").unwrap();
+        let mut run = WorkflowRun::new("r".into(), 0, spec, 0);
+        store.upsert_run(&run).await.unwrap();
+        let ids = "SELECT job_uuid FROM jobs ORDER BY job_id";
+        let before: Vec<String> = sqlx::query_scalar(ids).fetch_all(&store.pool).await.unwrap();
+        assert_eq!(before.len(), 2);
+        assert_ne!(before[0], before[1]);
+        for id in &before {
+            assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+        }
+
+        let job = run.jobs.get_mut("a").unwrap();
+        job.state = JobState::Cancelled;
+        store.upsert_job("r", job, None).await.unwrap();
+        store.pool.close().await;
+        let store = RunStore::open(&path).await.unwrap();
+        let after: Vec<String> = sqlx::query_scalar(ids).fetch_all(&store.pool).await.unwrap();
+        assert_eq!(after, before);
+        store.pool.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reopening_assigns_only_missing_job_uuids() {
+        let path = std::env::temp_dir().join(format!("roster-store-{}.db", uuid::Uuid::new_v4()));
+        let store = RunStore::open(&path).await.unwrap();
+        let existing = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO jobs (run_id, job_id, state, job_uuid) VALUES
+                     ('old', 'train', 'Succeeded', NULL), ('new', 'train', 'Running', ?)")
+            .bind(&existing).execute(&store.pool).await.unwrap();
+        store.pool.close().await;
+
+        let ids = "SELECT job_uuid FROM jobs ORDER BY run_id";
+        let store = RunStore::open(&path).await.unwrap();
+        let first: Vec<String> = sqlx::query_scalar(ids).fetch_all(&store.pool).await.unwrap();
+        assert_eq!(first[0], existing);
+        assert_eq!(uuid::Uuid::parse_str(&first[1]).unwrap().get_version_num(), 4);
+        store.pool.close().await;
+
+        let store = RunStore::open(&path).await.unwrap();
+        let second: Vec<String> = sqlx::query_scalar(ids).fetch_all(&store.pool).await.unwrap();
+        assert_eq!(second, first);
+        store.pool.close().await;
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
