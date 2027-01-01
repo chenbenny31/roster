@@ -622,7 +622,7 @@ fn local_time(raw: &str) -> Option<DateTime<Local>> {
 }
 
 fn status_time(at: Option<DateTime<Local>>, submitted: Option<DateTime<Local>>) -> String {
-    let Some(t) = at else { return "?".into() };
+    let Some(t) = at else { return "Invalid".into() };
     if submitted.is_some_and(|s| s.date_naive() == t.date_naive() && s.offset() == t.offset()) {
         t.format("%H:%M:%S").to_string()
     } else {
@@ -631,8 +631,8 @@ fn status_time(at: Option<DateTime<Local>>, submitted: Option<DateTime<Local>>) 
 }
 
 fn elapsed(start: Option<DateTime<Local>>, end: Option<DateTime<Local>>) -> String {
-    let Some((start, end)) = start.zip(end) else { return "?".into() };
-    if end < start { return "?".into(); }
+    let Some((start, end)) = start.zip(end) else { return "Invalid".into() };
+    if end < start { return "Invalid".into(); }
     let s = (end - start).num_seconds();
     if s == 0 && end > start { return "<1s".into(); }
     format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
@@ -644,13 +644,19 @@ fn job_fields(job: &JobDetail, submitted: Option<DateTime<Local>>, now: DateTime
     let end = job.ended_at.as_deref().and_then(local_time);
     if job.started_at.is_some() {
         fields.push(format!("Started {}", status_time(start, submitted)));
+    } else if job.state == "Running" {
+        fields.push("Started Missing".into());
     }
     if job.ended_at.is_some() {
         fields.push(format!("Ended {}", status_time(end, submitted)));
     }
     if job.started_at.is_some() {
-        let until = if job.state == "Running" && job.ended_at.is_none() { Some(now) } else { end };
-        fields.push(format!("Elapsed {}", elapsed(start, until)));
+        let duration = match (&job.ended_at, job.state.as_str()) {
+            (Some(_), _) => elapsed(start, end),
+            (None, "Running") => elapsed(start, Some(now)),
+            (None, _) => "Missing".into(),
+        };
+        fields.push(format!("Elapsed {duration}"));
     }
     if let Some(code) = job.exit_code {
         fields.push(format!("Exit {code}"));
@@ -709,7 +715,8 @@ fn write_run(mut out: impl std::io::Write, run: RunDetail, columns: Option<usize
 {
     let limit = columns.unwrap_or(usize::MAX);
     let submitted = local_time(&run.created_at);
-    let mut header = vec![format!("Submitted {}", status_time(submitted, None))];
+    let stamp = if run.created_at.is_empty() { "Missing".into() } else { status_time(submitted, None) };
+    let mut header = vec![format!("Submitted {stamp}")];
     // A failed or cancelled run can still have running siblings.
     let finished = !run.jobs.is_empty() && run.jobs.iter().all(|job| {
         JobState::from_str(&job.state).is_some_and(|state| state.is_terminal())
@@ -932,17 +939,26 @@ mod tests {
         assert!(status_time(Some(now), Some(start)).contains(' '));
 
         job.ended_at = Some("bad".into());
-        assert_eq!(&fields(&job)[1..], ["Ended ?", "Elapsed ?"]);
+        assert_eq!(&fields(&job)[1..], ["Ended Invalid", "Elapsed Invalid"]);
         job.ended_at = None;
         job.state = "Failed".into();
         job.exit_code = Some(17);
-        assert_eq!(&fields(&job)[1..], ["Elapsed ?", "Exit 17"]);
+        assert_eq!(&fields(&job)[1..], ["Elapsed Missing", "Exit 17"]);
         job.ended_at = Some("2026-12-31T11:59:59.999999Z".into());
-        assert_eq!(fields(&job)[2], "Elapsed ?");
+        assert_eq!(fields(&job)[2], "Elapsed Invalid");
         job.ended_at = Some("2026-12-31T12:00:00.125Z".into());
         assert_eq!(fields(&job)[2], "Elapsed <1s");
         assert_eq!(elapsed(Some(start), Some(start)), "0:00:00");
         assert_eq!(elapsed(Some(start), Some(start + TimeDelta::seconds(1))), "0:00:01");
+    }
+
+    #[test]
+    fn missing_start_is_expected_before_dispatch() {
+        let now = local_time("2026-12-31T12:00:00Z").unwrap();
+        let mut job = JobDetail { state: "Queued".into(), ..Default::default() };
+        assert!(job_fields(&job, None, now).is_empty());
+        job.state = "Running".into();
+        assert_eq!(job_fields(&job, None, now), ["Started Missing"]);
     }
 
     #[test]
@@ -993,7 +1009,7 @@ mod tests {
         let mut out = Vec::new();
         write_run(&mut out, run, Some(40), now).unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.starts_with("Submitted ?"));
+        assert!(text.starts_with("Submitted Missing"));
         assert!(text.contains("├─ 7/2") && !text.contains("7/1"));
         assert!(text.ends_with("7/2  Exit 17  Reason bad?input\nold  Exit 0\n"));
         assert!(text.lines().all(|line| line.width() <= 40));
