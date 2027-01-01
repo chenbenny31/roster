@@ -589,7 +589,10 @@ fn write_runs(mut out: impl std::io::Write, runs: Vec<RunSummary>, columns: Opti
                 Some([]) => "-".into(),
                 Some(ids) => ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","),
             };
-            rows.push([id, status_cell(&job.job_id), status_cell(&job.state), node, gpu, "-".into()]);
+            let uuid = job.job_uuid
+                .filter(|s| s.len() == uuid::fmt::Hyphenated::LENGTH && uuid::Uuid::try_parse(s).is_ok())
+                .unwrap_or_else(|| "-".into());
+            rows.push([id, status_cell(&job.job_id), status_cell(&job.state), node, gpu, uuid]);
         }
     }
 
@@ -752,7 +755,7 @@ fn write_run(mut out: impl std::io::Write, run: RunDetail, columns: Option<usize
             notes.push(fields);
         }
         jobs.push(roster::store::JobSummary {
-            position: job.position, job_id: job.job_id, state: job.state,
+            position: job.position, job_id: job.job_id, job_uuid: job.job_uuid, state: job.state,
             node: job.node, gpu_indices: job.gpu_indices,
             execution_recorded: job.started_at.is_some() || job.exit_code.is_some(),
         });
@@ -872,7 +875,7 @@ mod tests {
     #[test]
     fn cancelling_requires_a_request_and_unfinished_work() {
         let job = |id: &str, state: &str| roster::store::JobSummary {
-            job_id: id.into(), state: state.into(), position: None, node: None, gpu_indices: None,
+            job_id: id.into(), job_uuid: None, state: state.into(), position: None, node: None, gpu_indices: None,
             execution_recorded: false,
         };
         let mut run = RunSummary {
@@ -900,19 +903,19 @@ mod tests {
             cancel_requested_at: None,
             jobs: vec![
                 JobSummary {
-                    position: Some(2), job_id: "eval".into(), state: "Running".into(),
+                    position: Some(2), job_id: "eval".into(), job_uuid: None, state: "Running".into(),
                     node: Some("gpu-a".into()), gpu_indices: Some(vec![0, 12]), execution_recorded: true,
                 },
                 JobSummary {
-                    position: Some(3), job_id: "cpu".into(), state: "Running".into(),
+                    position: Some(3), job_id: "cpu".into(), job_uuid: None, state: "Running".into(),
                     node: Some("local".into()), gpu_indices: Some(vec![]), execution_recorded: true,
                 },
                 JobSummary {
-                    position: Some(4), job_id: "legacy".into(), state: "Running".into(),
+                    position: Some(4), job_id: "legacy".into(), job_uuid: None, state: "Running".into(),
                     node: None, gpu_indices: None, execution_recorded: false,
                 },
                 JobSummary {
-                    position: None, job_id: "old\njob".into(), state: "Pending".into(),
+                    position: None, job_id: "old\njob".into(), job_uuid: None, state: "Pending".into(),
                     node: None, gpu_indices: None, execution_recorded: false,
                 },
             ],
@@ -922,7 +925,7 @@ mod tests {
             status: "Failed".into(), run_id: "older".into(),
             cancel_requested_at: None,
             jobs: vec![JobSummary {
-                position: Some(1), job_id: "step".into(), state: "Failed".into(),
+                position: Some(1), job_id: "step".into(), job_uuid: None, state: "Failed".into(),
                 node: None, gpu_indices: None, execution_recorded: false,
             }],
         };
@@ -943,12 +946,13 @@ mod tests {
     #[test]
     fn narrow_status_keeps_ids_and_placement() {
         let uuid = "abcd1234-1234-4abc-8123-0123456789ab";
+        let job_uuid = "90d6d753-67a6-42de-91b1-5b74fa24e76a";
         let run = || RunSummary {
             seq_id: Some(12), run_id: uuid.into(), workflow_name: "训练".repeat(10),
             status: "Running".into(),
             cancel_requested_at: None,
             jobs: vec![roster::store::JobSummary {
-                position: Some(2), job_id: "train".into(), state: "Running".into(),
+                position: Some(2), job_id: "train".into(), job_uuid: Some(job_uuid.into()), state: "Running".into(),
                 node: Some("gpu-a".into()), gpu_indices: Some(vec![0, 12]), execution_recorded: true,
             }],
         };
@@ -956,8 +960,8 @@ mod tests {
             let mut out = Vec::new();
             write_runs(&mut out, vec![run()], Some(width)).unwrap();
             let text = String::from_utf8(out).unwrap();
-            assert!(text.lines().all(|line| line.width() <= width || line == uuid));
-            for field in [uuid, "12/2", "gpu-a", "0,12", "Running"] {
+            assert!(text.lines().all(|line| line.width() <= width || line == uuid || line == job_uuid));
+            for field in [uuid, job_uuid, "12/2", "gpu-a", "0,12", "Running"] {
                 assert!(text.contains(field), "{text}");
             }
         }

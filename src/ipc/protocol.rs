@@ -114,6 +114,8 @@ pub struct RunSummary {
 pub struct JobDetail {
     pub position:   Option<usize>, // same saved declaration position as in JobSummary
     pub job_id:     String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_uuid:   Option<String>,
     pub state:      String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node:       Option<String>,
@@ -207,9 +209,10 @@ mod tests {
 
     #[test]
     fn overview_keeps_the_saved_job_position() {
+        let uuid = "90d6d753-67a6-42de-91b1-5b74fa24e76a";
         let run = RunSummary {
             jobs: vec![JobSummary {
-                position: Some(2), job_id: "eval".into(), state: "Running".into(),
+                position: Some(2), job_id: "eval".into(), job_uuid: Some(uuid.into()), state: "Running".into(),
                 node: Some("gpu-a".into()), gpu_indices: Some(vec![0]), execution_recorded: true,
             }],
             ..RunSummary::default()
@@ -219,6 +222,7 @@ mod tests {
         let job = &runs[0].jobs[0];
         assert_eq!(job.position, Some(2));
         assert_eq!(job.job_id, "eval");
+        assert_eq!(job.job_uuid.as_deref(), Some(uuid));
         assert_eq!(job.state, "Running");
         assert!(job.execution_recorded);
         assert_eq!(job.node.as_deref(), Some("gpu-a"));
@@ -228,6 +232,7 @@ mod tests {
             r#"{"position":2,"job_id":"eval","state":"Running"}"#
         ).unwrap();
         assert!(old.node.is_none() && old.gpu_indices.is_none());
+        assert!(old.job_uuid.is_none());
         assert!(!old.execution_recorded);
     }
 
@@ -271,6 +276,7 @@ mod tests {
         assert_eq!(detail.job_id, "train");
         assert_eq!(detail.state, "Running");
         assert_eq!(detail.position, None);
+        assert_eq!(detail.job_uuid, None);
         assert_eq!(detail.node, None);
         assert_eq!(detail.gpu_indices, None);
         assert_eq!(detail.exit_code, None);

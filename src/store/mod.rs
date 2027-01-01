@@ -34,6 +34,8 @@ pub struct RunStore {
 pub struct JobSummary {
     pub position: Option<usize>, // one-based, only when declared in the saved workflow
     pub job_id:   String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_uuid: Option<String>,
     pub state:    String,
     #[serde(default)]
     pub execution_recorded: bool, // A start or exit was recorded. Older replies omit this.
@@ -360,7 +362,7 @@ impl RunStore {
         .fetch_all(&mut *tx)
         .await?;
         let jobs = sqlx::query(
-            "SELECT run_id, job_id, state AS job_state, node, allocation,
+            "SELECT run_id, job_id, job_uuid, state AS job_state, node, allocation,
                     (started_at IS NOT NULL OR exit_code IS NOT NULL) AS execution_recorded
              FROM jobs ORDER BY run_id, job_id",
         )
@@ -434,7 +436,7 @@ impl RunStore {
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
             "SELECT r.rowid AS seq_id, r.run_id, r.workflow_name, r.created_at, j.job_id, j.state AS job_state,
-                    j.node, j.allocation, j.exit_code, j.started_at, j.ended_at, j.log_path, j.reason,
+                    j.job_uuid, j.node, j.allocation, j.exit_code, j.started_at, j.ended_at, j.log_path, j.reason,
                     (j.started_at IS NOT NULL OR j.exit_code IS NOT NULL) AS execution_recorded
              FROM runs r
              LEFT JOIN jobs j on j.run_id = r.run_id
@@ -552,6 +554,7 @@ impl RunAccumulator {
             };
             self.jobs.push(JobSummary {
                 position: None, job_id: row.get("job_id"), state, node, gpu_indices,
+                job_uuid: row.try_get("job_uuid").ok().flatten(),
                 execution_recorded: row.get("execution_recorded"),
             });
         }
@@ -689,7 +692,7 @@ mod tests {
             workflow_name: "test".into(),
             created_at: "2026-01-01".into(),
             jobs: vec![JobSummary {
-                position: None, job_id: "train".into(), state: "Unrecognized".into(),
+                position: None, job_id: "train".into(), job_uuid: None, state: "Unrecognized".into(),
                 node: None, gpu_indices: None, execution_recorded: false,
             }],
         }.into_run_record(None);

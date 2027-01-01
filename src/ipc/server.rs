@@ -306,6 +306,10 @@ async fn status_pairs_placement_with_the_declared_job() {
     let Response::StatusResult { run } = reply else { panic!("expected run details") };
     let [train, eval] = run.jobs.as_slice() else { panic!("expected both jobs") };
     assert_eq!(run.cancel_requested_at, Some(requested));
+    assert!(train.job_uuid.is_some() && eval.job_uuid.is_some());
+    assert_ne!(train.job_uuid, eval.job_uuid);
+    assert_eq!(train.job_uuid, runs[0].jobs[0].job_uuid);
+    assert_eq!(eval.job_uuid, runs[0].jobs[1].job_uuid);
     assert_eq!(train.state, "Running");
     assert_eq!((train.job_id.as_str(), train.position), ("train", Some(1)));
     assert_eq!(train.node.as_deref(), Some("gpu-a"));
@@ -357,6 +361,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     jobs: job_rows.into_iter().zip(run_row.jobs).map(|(j, summary)| JobDetail {
                         position: summary.position,
                         job_id: j.job_id,
+                        job_uuid: summary.job_uuid,
                         state: j.state,
                         node: summary.node,
                         gpu_indices: summary.gpu_indices,
