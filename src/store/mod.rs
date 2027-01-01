@@ -403,24 +403,33 @@ impl RunStore {
             .ok_or_else(|| anyhow::anyhow!("run '{}' not found", target))
     }
 
-    /// Resolve a full job UUID to the existing worker key. Reject a collision with a run UUID.
-    pub(crate) async fn read_job_uuid(&self, input: &str) -> anyhow::Result<(String, String)> {
+    /// A bare UUID must name exactly one run or one job with an existing parent.
+    pub(crate) async fn read_uuid(&self, input: &str) -> anyhow::Result<(String, Option<String>)> {
         let id = uuid::Uuid::try_parse(input).ok()
             .filter(|_| input.len() == uuid::fmt::Hyphenated::LENGTH)
-            .ok_or_else(|| anyhow::anyhow!("expected a full job UUID"))?;
-        let found: Option<(String, String, bool)> = sqlx::query_as(
-            "SELECT j.run_id, j.job_id, EXISTS (SELECT 1 FROM runs WHERE run_id = ?1)
-             FROM jobs j JOIN runs r ON r.run_id = j.run_id WHERE j.job_uuid = ?1",
+            .ok_or_else(|| anyhow::anyhow!("expected a full UUID"))?;
+        let mut matches: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT run_id, NULL FROM runs WHERE run_id = ?1
+             UNION ALL
+             SELECT j.run_id, j.job_id FROM jobs j JOIN runs r ON r.run_id = j.run_id
+             WHERE j.job_uuid = ?1",
         )
         .bind(id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
 
-        match found {
-            Some((run, job, false)) => Ok((run, job)),
-            Some(_) => anyhow::bail!("UUID '{id}' names both a run and a job"),
-            None => anyhow::bail!("job UUID '{id}' not found"),
+        match matches.len() {
+            0 => anyhow::bail!("UUID '{id}' not found"),
+            1 => Ok(matches.remove(0)),
+            _ => anyhow::bail!("UUID '{id}' names both a run and a job"),
         }
+    }
+
+    /// Logs always require a job, even if the input is a valid run UUID.
+    pub(crate) async fn read_job_uuid(&self, input: &str) -> anyhow::Result<(String, String)> {
+        let (run, job) = self.read_uuid(input).await?;
+        let job = job.ok_or_else(|| anyhow::anyhow!("job UUID '{input}' not found"))?;
+        Ok((run, job))
     }
 
     /// Only NUMBER/NUMBER uses declaration order. UUID/JOB_ID always names the job literally.
@@ -854,6 +863,7 @@ mod tests {
         let after: Vec<String> = sqlx::query_scalar(ids).fetch_all(&store.pool).await.unwrap();
         assert_eq!(after, before);
         let id = &after[0];
+        assert_eq!(store.read_uuid(id).await.unwrap(), ("r".into(), Some("a".into())));
         assert_eq!(store.read_job_uuid(&id.to_ascii_uppercase()).await.unwrap(), ("r".into(), "a".into()));
         assert!(store.read_job_uuid(&id[..8]).await.is_err());
         assert!(store.read_job_uuid(&id.replace('-', "")).await.is_err());
@@ -862,6 +872,9 @@ mod tests {
         sqlx::query("INSERT INTO runs (run_id, workflow_name, created_at) VALUES (?, 'other', '2026-12-31')")
             .bind(id).execute(&store.pool).await.unwrap();
         assert!(store.read_job_uuid(id).await.unwrap_err().to_string().contains("both a run and a job"));
+        sqlx::query("DELETE FROM jobs WHERE job_uuid = ?").bind(id).execute(&store.pool).await.unwrap();
+        assert_eq!(store.read_uuid(&id.to_ascii_uppercase()).await.unwrap(), (id.clone(), None));
+        assert!(store.read_job_uuid(id).await.is_err());
         store.pool.close().await;
         std::fs::remove_file(path).unwrap();
     }

@@ -29,7 +29,11 @@ pub enum Request {
     Ping,
     Submit { spec_yaml: String }, // client read file and send content
     Ps,
-    Status { run_id: String },
+    Status {
+        run_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_job: bool, // only a bare UUID can name either a run or a job
+    },
     Logs { run_id: String, job_id: String },
     LogByUuid { job_uuid: String },
     Cancel { run_id: String },
@@ -235,6 +239,16 @@ mod tests {
         assert!(old.node.is_none() && old.gpu_indices.is_none());
         assert!(old.job_uuid.is_none());
         assert!(!old.execution_recorded);
+    }
+
+    #[test]
+    fn status_requires_explicit_job_lookup() {
+        let old = r#"{"type":"Status","run_id":"7"}"#;
+        let request: Request = serde_json::from_str(old).unwrap();
+        assert!(matches!(request, Request::Status { allow_job: false, .. }));
+        assert_eq!(serde_json::to_string(&request).unwrap(), old);
+        let request = Request::Status { run_id: "90d6d753-67a6-42de-91b1-5b74fa24e76a".into(), allow_job: true };
+        assert!(matches!(round_trip_request(request), Request::Status { allow_job: true, .. }));
     }
 
     #[test]

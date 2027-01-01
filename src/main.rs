@@ -96,9 +96,10 @@ enum Command {
         #[arg(help = "path to workflow YAML")]
         file: String,
     },
-    /// List runs or inspect one run
+    /// List runs or inspect one run or job
     Status {
-        #[arg(value_name = "RUN", help = "Run number or UUID")]
+        #[arg(value_name = "RUN|RUN/JOB|JOB_UUID",
+              help = "Run number, full run or job UUID, or RUN/JOB. Use 1/2 for run 1's second job in YAML order")]
         id: Option<String>,
     },
     /// Print the end of a job's log (up to 1 MB), read on the node that ran it
@@ -222,17 +223,33 @@ async fn main() -> anyhow::Result<()> {
             }
         },
         Command::Status { id } => {
-            let request = match id {
-                Some(run_id) => Request::Status { run_id },
-                None => Request::Ps,
+            let uuid = id.as_deref().filter(|s| {
+                s.len() == uuid::fmt::Hyphenated::LENGTH && uuid::Uuid::try_parse(s).is_ok()
+            });
+            let (request, mut job) = match id.as_deref() {
+                None => (Request::Ps, None),
+                Some(target) => match target.split_once('/') {
+                    Some(("", _) | (_, "")) => bail!("status requires RUN, RUN/JOB or a full job UUID"),
+                    Some((run, job)) => (Request::Status { run_id: run.into(), allow_job: false }, Some((run, job))),
+                    None => (Request::Status { run_id: target.into(), allow_job: uuid.is_some() }, None),
+                },
             };
             match client::send(request).await? {
-                Response::PsResult { runs } => write_runs(std::io::stdout().lock(), runs, stdout_columns())?,
-                Response::StatusResult { run } => {
-                    write_run(std::io::stdout().lock(), run, stdout_columns(), Local::now())?;
+                Response::PsResult { runs } if id.is_none() => write_runs(std::io::stdout().lock(), runs, stdout_columns())?,
+                Response::StatusResult { run } if id.is_some() => {
+                    let name;
+                    if let Some(id) = uuid.filter(|id| !run.run_id.eq_ignore_ascii_case(id)) {
+                        let mut matches = run.jobs.iter().filter(|row| {
+                            row.job_uuid.as_deref().is_some_and(|uuid| uuid.eq_ignore_ascii_case(id))
+                        });
+                        name = matches.next().context("job UUID missing from status reply")?.job_id.clone();
+                        if matches.next().is_some() { bail!("ambiguous job UUID in status reply"); }
+                        job = Some((id, &name));
+                    }
+                    write_run(std::io::stdout().lock(), run, job, stdout_columns(), Local::now())?;
                 }
                 Response::Error { message } => bail!("{}", message),
-                other => bail!("unexpected reply: {:?}", other),
+                _ => bail!("unexpected status reply"),
             }
         },
         Command::Log { id } => {
@@ -730,9 +747,27 @@ fn write_fields(out: &mut impl std::io::Write, fields: &[String], limit: usize) 
     writeln!(out, "{}", line.trim_end())
 }
 
-fn write_run(mut out: impl std::io::Write, run: RunDetail, columns: Option<usize>, now: DateTime<Local>)
-    -> std::io::Result<()>
+fn write_run(mut out: impl std::io::Write, run: RunDetail, target: Option<(&str, &str)>,
+             columns: Option<usize>, now: DateTime<Local>) -> anyhow::Result<()>
 {
+    // Select from the same snapshot as the parent. Never use the visible row number.
+    let number = match target {
+        Some((run, job)) if run.bytes().all(|b| b.is_ascii_digit()) && job.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(job.parse::<usize>().ok().filter(|n| *n > 0).context("invalid job number")?)
+        }
+        _ => None,
+    };
+    let visible = |position: Option<usize>, name: &str| match number {
+        Some(n) => position == Some(n),
+        None => target.is_none_or(|(_, job)| name == job),
+    };
+    if let Some((parent, job)) = target {
+        match run.jobs.iter().filter(|j| visible(j.position, &j.job_id)).count() {
+            1 => {}
+            0 => bail!("job '{parent}/{job}' not found"),
+            _ => bail!("ambiguous job '{parent}/{job}'"),
+        }
+    }
     let limit = columns.unwrap_or(usize::MAX);
     let submitted = local_time(&run.created_at);
     let stamp = if run.created_at.is_empty() { "Missing".into() } else { status_time(submitted, None) };
@@ -750,7 +785,11 @@ fn write_run(mut out: impl std::io::Write, run: RunDetail, columns: Option<usize
     let mut jobs = Vec::new();
     let mut notes = Vec::new();
     for job in run.jobs {
-        let mut fields = job_fields(&job, submitted, now);
+        let mut fields = if visible(job.position, &job.job_id) {
+            job_fields(&job, submitted, now)
+        } else {
+            Vec::new()
+        };
         if !fields.is_empty() {
             let id = match (run.seq_id, job.position) {
                 (Some(n), Some(pos)) => format!("{n}/{pos}"),
@@ -765,10 +804,15 @@ fn write_run(mut out: impl std::io::Write, run: RunDetail, columns: Option<usize
             execution_recorded: job.started_at.is_some() || job.exit_code.is_some(),
         });
     }
-    let summary = RunSummary {
+    let mut summary = RunSummary {
         seq_id: run.seq_id, run_id: run.run_id, workflow_name: run.workflow_name, status: run.status,
         cancel_requested_at: run.cancel_requested_at, jobs,
     };
+    if target.is_some() {
+        // A sibling can keep the parent Cancelling after this job has ended.
+        summary.status = run_label(&summary).to_owned();
+        summary.jobs.retain(|job| visible(job.position, &job.job_id));
+    }
     write_runs(&mut out, vec![summary], columns)?;
     if !notes.is_empty() { writeln!(out)?; }
     for fields in notes {
@@ -1010,6 +1054,34 @@ mod tests {
     }
 
     #[test]
+    fn selected_job_keeps_its_position_and_parent_state() {
+        let show = |parent: &str, job: &str| {
+            let run = RunDetail {
+                seq_id: Some(7), status: "Cancelled".into(), cancel_requested_at: Some("saved".into()),
+                jobs: vec![
+                    JobDetail { position: Some(1), job_id: "train".into(), state: "Running".into(), ..Default::default() },
+                    JobDetail { position: Some(2), job_id: "1".into(), state: "Succeeded".into(),
+                        exit_code: Some(0), ..Default::default() },
+                ],
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let result = write_run(&mut out, run, Some((parent, job)), None, Local::now());
+            if result.is_err() { assert!(out.is_empty()); }
+            result.map(|_| String::from_utf8(out).unwrap())
+        };
+        let text = show("7", "2").unwrap();
+        assert!(text.contains("Viewed") && text.contains("Cancelling"));
+        assert!(text.contains("7/2") && text.contains("Exit 0") && !text.contains("7/1"));
+        assert!(show("7", "1").unwrap().contains("train"));
+        assert!(show("90d6d753-67a6-42de-91b1-5b74fa24e76a", "1").unwrap().contains("7/2"));
+        assert!(show("7", "train").unwrap().contains("7/1"));
+        for bad in ["0", "3", "18446744073709551616", "missing"] {
+            assert!(show("7", bad).is_err());
+        }
+    }
+
+    #[test]
     fn viewed_stays_until_every_job_has_ended() {
         let raw = "2026-12-31T12:00:00.125Z";
         let now = local_time(raw).unwrap();
@@ -1023,7 +1095,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out = Vec::new();
-            write_run(&mut out, run, None, now).unwrap();
+            write_run(&mut out, run, None, None, now).unwrap();
             String::from_utf8(out).unwrap().lines().next().unwrap().to_owned()
         };
         let submitted = format!("Submitted {}", now.format("%Y-%m-%d %H:%M:%S %:z"));
@@ -1055,7 +1127,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = Vec::new();
-        write_run(&mut out, run, Some(40), now).unwrap();
+        write_run(&mut out, run, None, Some(40), now).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("Submitted Missing"));
         assert!(text.contains("├─ 7/2") && !text.contains("7/1"));
@@ -1076,7 +1148,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = Vec::new();
-        write_run(&mut out, run, None, Local::now()).unwrap();
+        write_run(&mut out, run, None, None, Local::now()).unwrap();
         let text = String::from_utf8(out).unwrap();
         let cells = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(cells.contains("train Cancelled ? ?"));

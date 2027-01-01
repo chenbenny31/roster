@@ -302,7 +302,7 @@ async fn status_pairs_placement_with_the_declared_job() {
     let Response::PsResult { runs } = overview else { panic!("expected overview") };
     assert_eq!(runs[0].cancel_requested_at.as_ref(), Some(&requested));
 
-    let reply = dispatch(Request::Status { run_id: seq.to_string() }, state).await;
+    let reply = dispatch(Request::Status { run_id: seq.to_string(), allow_job: false }, state.clone()).await;
     let Response::StatusResult { run } = reply else { panic!("expected run details") };
     let [train, eval] = run.jobs.as_slice() else { panic!("expected both jobs") };
     assert_eq!(run.cancel_requested_at, Some(requested));
@@ -316,6 +316,14 @@ async fn status_pairs_placement_with_the_declared_job() {
     assert_eq!(train.gpu_indices.as_deref(), Some(&[3][..]));
     assert_eq!((eval.job_id.as_str(), eval.position), ("eval", Some(2)));
     assert!(eval.node.is_none() && eval.gpu_indices.is_none());
+
+    let id = eval.job_uuid.clone().unwrap();
+    let request = Request::Status { run_id: id.clone(), allow_job: false };
+    assert!(matches!(dispatch(request, state.clone()).await, Response::Error { .. }));
+    let request = Request::Status { run_id: id, allow_job: true };
+    let Response::StatusResult { run } = dispatch(request, state).await else { panic!("expected parent") };
+    assert_eq!(run.run_id, "run-1");
+    assert_eq!(run.jobs.len(), 2);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -339,8 +347,13 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 },
             }
         },
-        Request::Status { run_id } => {
-            let run_id = match state.store.read_run_id(run_id).await {
+        Request::Status { run_id, allow_job } => {
+            let parent = if allow_job {
+                state.store.read_uuid(&run_id).await.map(|(run, _)| run)
+            } else {
+                state.store.read_run_id(run_id).await
+            };
+            let run_id = match parent {
                 Ok(id) => id,
                 Err(error) => return Response::Error { message: error.to_string() },
             };
