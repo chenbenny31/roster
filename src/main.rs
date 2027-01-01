@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{bail, Context};
-use chrono::{Local, TimeDelta};
+use chrono::{DateTime, Local, TimeDelta};
 use clap::{Parser, Subcommand};
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
@@ -15,7 +15,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use roster::ipc::client;
-use roster::ipc::protocol::{parse_cancel_id, NodeInfo, NodeStatus, Request, Response, RunSummary};
+use roster::ipc::protocol::{parse_cancel_id, JobDetail, NodeInfo, NodeStatus, Request, Response, RunDetail, RunSummary};
 use roster::node;
 use roster::paths::{daemon_log_path, nodes_path, socket_path, unit_path};
 use roster::resource::discovery::{self, SystemResources};
@@ -227,7 +227,9 @@ async fn main() -> anyhow::Result<()> {
             };
             match client::send(request).await? {
                 Response::PsResult { runs } => write_runs(std::io::stdout().lock(), runs, stdout_columns())?,
-                reply @ Response::StatusResult { .. } => println!("{:?}", reply),
+                Response::StatusResult { run } => {
+                    write_run(std::io::stdout().lock(), run, stdout_columns(), Local::now())?;
+                }
                 Response::Error { message } => bail!("{}", message),
                 other => bail!("unexpected reply: {:?}", other),
             }
@@ -614,6 +616,133 @@ fn write_runs(mut out: impl std::io::Write, runs: Vec<RunSummary>, columns: Opti
     Ok(())
 }
 
+fn local_time(raw: &str) -> Option<DateTime<Local>> {
+    DateTime::parse_from_rfc3339(raw).ok().map(|t| t.with_timezone(&Local))
+}
+
+fn status_time(at: Option<DateTime<Local>>, submitted: Option<DateTime<Local>>) -> String {
+    let Some(t) = at else { return "?".into() };
+    if submitted.is_some_and(|s| s.date_naive() == t.date_naive() && s.offset() == t.offset()) {
+        t.format("%H:%M:%S%.3f").to_string()
+    } else {
+        t.format("%Y-%m-%d %H:%M:%S%.3f %:z").to_string()
+    }
+}
+
+fn elapsed(start: Option<DateTime<Local>>, end: Option<DateTime<Local>>) -> String {
+    let Some((start, end)) = start.zip(end) else { return "?".into() };
+    if end < start { return "?".into(); }
+    let ms = end.timestamp_millis() - start.timestamp_millis();
+    if ms < 1000 { return format!("{ms}ms"); }
+    let s = ms / 1000;
+    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+fn job_fields(job: &JobDetail, submitted: Option<DateTime<Local>>, now: DateTime<Local>) -> Vec<String> {
+    let mut fields = Vec::new();
+    let start = job.started_at.as_deref().and_then(local_time);
+    let end = job.ended_at.as_deref().and_then(local_time);
+    if job.started_at.is_some() {
+        fields.push(format!("Started {}", status_time(start, submitted)));
+    }
+    if job.ended_at.is_some() {
+        fields.push(format!("Ended {}", status_time(end, submitted)));
+    }
+    if job.started_at.is_some() {
+        let until = if job.state == "Running" && job.ended_at.is_none() { Some(now) } else { end };
+        fields.push(format!("Elapsed {}", elapsed(start, until)));
+    }
+    if let Some(code) = job.exit_code {
+        fields.push(format!("Exit {code}"));
+    }
+    if let Some(reason) = job.reason.as_deref() {
+        // The scheduler may have included the same code in the log excerpt.
+        let text = match job.exit_code {
+            Some(code) if reason == format!("exit {code}") => return fields,
+            Some(code) => reason.strip_prefix(&format!("exit {code}: ")).unwrap_or(reason),
+            None => reason,
+        };
+        fields.push(format!("Reason {}", status_cell(text)));
+    }
+    fields
+}
+
+/// Keep a label and its value together when possible. Never truncate a reason.
+fn write_fields(out: &mut impl std::io::Write, fields: &[String], limit: usize) -> std::io::Result<()> {
+    let mut line = String::new();
+    for field in fields {
+        if !line.is_empty() {
+            if line.width() + 2 + field.width() > limit {
+                writeln!(out, "{}", line.trim_end())?;
+                line.clear();
+            }
+            line.push_str("  ");
+        }
+        if line.width() + field.width() <= limit {
+            line.push_str(field);
+            continue;
+        }
+
+        let mut used = line.width();
+        for word in field.split_inclusive(' ') {
+            if used > 2 && used + word.trim_end().width() > limit {
+                writeln!(out, "{}", line.trim_end())?;
+                line = "  ".into();
+                used = 2;
+            }
+            for g in word.graphemes(true) {
+                if used > 2 && used + g.width() > limit && g != " " {
+                    writeln!(out, "{}", line.trim_end())?;
+                    line = "  ".into();
+                    used = 2;
+                }
+                line.push_str(g);
+                used += g.width();
+            }
+        }
+    }
+    writeln!(out, "{}", line.trim_end())
+}
+
+fn write_run(mut out: impl std::io::Write, run: RunDetail, columns: Option<usize>, now: DateTime<Local>)
+    -> std::io::Result<()>
+{
+    let limit = columns.unwrap_or(usize::MAX);
+    let submitted = local_time(&run.created_at);
+    write_fields(&mut out, &[
+        format!("Submitted {}", status_time(submitted, None)),
+        format!("Viewed {}", status_time(Some(now), submitted)),
+    ], limit)?;
+    writeln!(out)?;
+
+    let mut jobs = Vec::new();
+    let mut notes = Vec::new();
+    for job in run.jobs {
+        let mut fields = job_fields(&job, submitted, now);
+        if !fields.is_empty() {
+            let id = match (run.seq_id, job.position) {
+                (Some(n), Some(pos)) => format!("{n}/{pos}"),
+                _ => status_cell(&job.job_id),
+            };
+            fields.insert(0, id);
+            notes.push(fields);
+        }
+        jobs.push(roster::store::JobSummary {
+            position: job.position, job_id: job.job_id, state: job.state,
+            node: job.node, gpu_indices: job.gpu_indices,
+        });
+    }
+    let summary = RunSummary {
+        seq_id: run.seq_id, run_id: run.run_id, workflow_name: run.workflow_name, status: run.status, jobs,
+    };
+    write_runs(&mut out, vec![summary], columns)?;
+    if !notes.is_empty() { writeln!(out)?; }
+    for fields in notes {
+        write_fields(&mut out, &fields, limit)?;
+    }
+    Ok(())
+}
+
 fn print_info(info: &NodeInfo) {
     println!("roster {}, daemon pid {}, {} jobs running", info.version, info.pid, info.running_jobs);
     println!("socket  {}", info.socket);
@@ -785,6 +914,58 @@ mod tests {
         let mut out = Vec::new();
         write_runs(&mut out, vec![run()], None).unwrap();
         assert!(String::from_utf8(out).unwrap().contains(&run().workflow_name));
+    }
+
+    #[test]
+    fn only_running_jobs_count_time_until_now() {
+        let raw = "2026-12-31T12:00:00Z";
+        let start = local_time(raw).unwrap();
+        let now = start + TimeDelta::seconds(90_061);
+        let mut job = JobDetail { state: "Running".into(), started_at: Some(raw.into()), ..Default::default() };
+        let fields = |job: &JobDetail| job_fields(job, Some(start), now);
+        assert_eq!(fields(&job)[1], "Elapsed 25:01:01");
+        assert!(status_time(Some(now), Some(start)).contains(' '));
+
+        job.ended_at = Some("bad".into());
+        assert_eq!(&fields(&job)[1..], ["Ended ?", "Elapsed ?"]);
+        job.ended_at = None;
+        job.state = "Failed".into();
+        job.exit_code = Some(17);
+        assert_eq!(&fields(&job)[1..], ["Elapsed ?", "Exit 17"]);
+        job.ended_at = Some("2026-12-31T11:59:59.999999Z".into());
+        assert_eq!(fields(&job)[2], "Elapsed ?");
+        job.ended_at = Some("2026-12-31T12:00:00.125Z".into());
+        assert_eq!(fields(&job)[2], "Elapsed 125ms");
+    }
+
+    #[test]
+    fn long_reasons_wrap_without_losing_words_or_splitting_graphemes() {
+        let fields = ["1/2".into(), format!("Failed on gpu-a {}", "👩‍🔬".repeat(10))];
+        let mut out = Vec::new();
+        write_fields(&mut out, &fields, 18).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text, format!("1/2\n  Failed on gpu-a\n  {}\n  👩‍🔬👩‍🔬\n", "👩‍🔬".repeat(8)));
+    }
+
+    #[test]
+    fn run_details_use_the_same_positions_and_handle_missing_data() {
+        let now = local_time("2026-12-31T12:00:00Z").unwrap();
+        let run = RunDetail {
+            seq_id: Some(7), run_id: "uuid".into(), workflow_name: "train".into(), status: "Failed".into(),
+            jobs: vec![
+                JobDetail { position: Some(2), job_id: "eval".into(), state: "Failed".into(),
+                    exit_code: Some(17), reason: Some("exit 17: bad\ninput".into()), ..Default::default() },
+                JobDetail { job_id: "old".into(), state: "Succeeded".into(), exit_code: Some(0), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        write_run(&mut out, run, Some(40), now).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("Submitted ?"));
+        assert!(text.contains("├─ 7/2") && !text.contains("7/1"));
+        assert!(text.ends_with("7/2  Exit 17  Reason bad?input\nold  Exit 0\n"));
+        assert!(text.lines().all(|line| line.width() <= 40));
     }
 
     #[test]
