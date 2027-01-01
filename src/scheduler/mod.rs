@@ -418,8 +418,8 @@ async fn advance_queued(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobE
                 continue;
             }
             for job in run.jobs.values() {
-                // a job cancelled after this tick's cancel_waiting doesn't start; the next tick ends it
-                if !matches!(job.state, JobState::Queued) || job.cancelling {
+                // Recheck with claim_launch after releasing the locks.
+                if !job.can_launch() {
                     continue;
                 }
                 let usable: Vec<bool> = online.iter().enumerate()
@@ -598,7 +598,7 @@ async fn advance_running(state: &Arc<DaemonState>, event_sender: &SpmcSender<Job
         runs.values()
             .flat_map(|run| {
                 run.jobs.values()
-                    .filter(|job| matches!(job.state, JobState::Running))
+                    .filter(|job| job.observed_state() == JobState::Running)
                     .filter_map(|job| {
                         // one execution per job for now; polling several and combining
                         // their outcomes comes with coordinated jobs

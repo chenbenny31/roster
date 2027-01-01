@@ -204,6 +204,7 @@ pub struct JobInstance {
     pub job_seq:    u64, // assigned at submit, used in JobEvent (Copy payload)
     pub spec:       JobSpec,
     pub state:      JobState,
+    pub(crate) pending_state: Option<JobState>, // observed, awaiting a successful save
     pub executions: Vec<Execution>, // set when Running, taken on release
     pub launching:  bool, // set from the dispatch claim until the result is applied
     pub cancelling: bool, // set before cancel, prevents non-zero exit -> Failed
@@ -222,6 +223,7 @@ impl JobInstance {
             job_seq,
             spec,
             state:      JobState::Pending,
+            pending_state: None,
             executions: Vec::new(),
             launching:  false,
             cancelling: false,
@@ -234,9 +236,18 @@ impl JobInstance {
         }
     }
 
+    /// Poll the live process even if its Running update has not committed yet.
+    pub(crate) fn observed_state(&self) -> JobState {
+        self.pending_state.unwrap_or(self.state)
+    }
+
+    pub(crate) fn can_launch(&self) -> bool {
+        self.state == JobState::Queued && self.pending_state.is_none() && !self.cancelling && !self.launching
+    }
+
     /// Called on the live job under the runs lock just before dispatch.
     pub(crate) fn claim_launch(&mut self) -> bool {
-        if self.state != JobState::Queued || self.cancelling || self.launching {
+        if !self.can_launch() {
             return false;
         }
         self.launching = true;
@@ -376,6 +387,24 @@ jobs:
         for job in run.jobs.values() {
             assert_eq!(job.state, JobState::Pending);
         }
+    }
+
+    #[test]
+    fn an_unsaved_transition_blocks_launch_and_preserves_run_status() {
+        let mut run = make_run("r");
+        let job = run.jobs.get_mut("preprocess").unwrap();
+        job.state = JobState::Queued;
+        assert_eq!(job.observed_state(), JobState::Queued);
+        assert!(job.can_launch());
+
+        for next in [JobState::Queued, JobState::Running, JobState::Failed] {
+            job.pending_state = Some(next);
+            assert_eq!(job.observed_state(), next);
+            assert!(!job.can_launch());
+            assert!(!job.claim_launch());
+        }
+        assert_eq!(job.state, JobState::Queued);
+        assert_eq!(run.status(), RunState::Running);
     }
 
     #[test]
