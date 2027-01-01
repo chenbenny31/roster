@@ -35,6 +35,8 @@ pub struct JobSummary {
     pub position: Option<usize>, // one-based, only when declared in the saved workflow
     pub job_id:   String,
     pub state:    String,
+    #[serde(default)]
+    pub execution_recorded: bool, // A start or exit was recorded. Older replies omit this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -199,8 +201,7 @@ impl RunStore {
         .await?)
     }
 
-    /// Write or overwrite a job's current state to SQLite; `node` names where it runs, and its allocation
-    /// is kept with it, both empty once it ended
+    /// A terminal update keeps the last placement for status. Only Running jobs can reclaim it.
     pub async fn upsert_job(&self, run_id: &str, job: &JobInstance, node: Option<&str>) -> anyhow::Result<()> {
         let mut conn = self.pool.acquire().await?;
         Self::write_job(&mut conn, run_id, job, node).await
@@ -213,9 +214,15 @@ impl RunStore {
             None => None,
         };
         sqlx::query(
-            "INSERT OR REPLACE INTO jobs
+            "INSERT INTO jobs
              (run_id, job_id, state, exit_code, started_at, ended_at, log_path, node, allocation, reason)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(run_id, job_id) DO UPDATE SET
+                 state = excluded.state, exit_code = excluded.exit_code,
+                 started_at = excluded.started_at, ended_at = excluded.ended_at,
+                 log_path = excluded.log_path, reason = excluded.reason,
+                 node = CASE WHEN ?11 THEN jobs.node ELSE excluded.node END,
+                 allocation = CASE WHEN ?11 THEN jobs.allocation ELSE excluded.allocation END",
         )
         .bind(run_id)
         .bind(&job.job_id)
@@ -227,6 +234,7 @@ impl RunStore {
         .bind(node)
         .bind(allocation)
         .bind(&job.reason)
+        .bind(job.state.is_terminal()) // ?11 keeps the node and allocation together
         .execute(conn)
         .await?;
 
@@ -267,7 +275,7 @@ impl RunStore {
     /// A job that can't be taken back after a restart ends as Interrupted
     pub async fn interrupt(&self, run_id: &str, job_id: &str) -> anyhow::Result<()> {
         sqlx::query(
-            "UPDATE jobs SET state = 'Interrupted', ended_at = ?, node = NULL, allocation = NULL
+            "UPDATE jobs SET state = 'Interrupted', ended_at = ?
              WHERE run_id = ? AND job_id = ?",
         )
         .bind(Utc::now().to_rfc3339())
@@ -293,7 +301,9 @@ impl RunStore {
         for run in runs {
             let run_id: String = run.get("run_id");
             let jobs = sqlx::query(
-                "SELECT run_id, job_id, state, exit_code, started_at, ended_at, log_path, node, allocation, reason
+                "SELECT run_id, job_id, state, exit_code, started_at, ended_at, log_path, reason,
+                        CASE WHEN state = 'Running' THEN node END AS node,
+                        CASE WHEN state = 'Running' THEN allocation END AS allocation
                  FROM jobs WHERE run_id = ?",
             )
             .bind(&run_id)
@@ -333,7 +343,9 @@ impl RunStore {
         .fetch_all(&mut *tx)
         .await?;
         let jobs = sqlx::query(
-            "SELECT run_id, job_id, state AS job_state, node, allocation FROM jobs ORDER BY run_id, job_id",
+            "SELECT run_id, job_id, state AS job_state, node, allocation,
+                    (started_at IS NOT NULL OR exit_code IS NOT NULL) AS execution_recorded
+             FROM jobs ORDER BY run_id, job_id",
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -405,7 +417,8 @@ impl RunStore {
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
             "SELECT r.rowid AS seq_id, r.run_id, r.workflow_name, r.created_at, j.job_id, j.state AS job_state,
-                    j.node, j.allocation, j.exit_code, j.started_at, j.ended_at, j.log_path, j.reason
+                    j.node, j.allocation, j.exit_code, j.started_at, j.ended_at, j.log_path, j.reason,
+                    (j.started_at IS NOT NULL OR j.exit_code IS NOT NULL) AS execution_recorded
              FROM runs r
              LEFT JOIN jobs j on j.run_id = r.run_id
              WHERE r.run_id = ? ORDER BY j.job_id",
@@ -510,7 +523,8 @@ impl RunAccumulator {
     fn push_job(&mut self, row: &SqliteRow) {
         // A LEFT JOIN returns a null state for a run without jobs.
         if let Some(state) = row.get::<Option<String>, _>("job_state") {
-            let (node, gpu_indices) = if state == JobState::Running.as_str() {
+            let placed = JobState::from_str(&state).is_some_and(|s| s == JobState::Running || s.is_terminal());
+            let (node, gpu_indices) = if placed {
                 let node = row.try_get::<Option<String>, _>("node").ok().flatten();
                 let indices = row.try_get::<Option<&str>, _>("allocation").ok().flatten()
                     .and_then(|json| serde_json::from_str::<Allocation>(json).ok())
@@ -519,7 +533,10 @@ impl RunAccumulator {
             } else {
                 (None, None)
             };
-            self.jobs.push(JobSummary { position: None, job_id: row.get("job_id"), state, node, gpu_indices });
+            self.jobs.push(JobSummary {
+                position: None, job_id: row.get("job_id"), state, node, gpu_indices,
+                execution_recorded: row.get("execution_recorded"),
+            });
         }
     }
 
@@ -615,6 +632,38 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    #[tokio::test]
+    async fn finished_placement_is_visible_only_to_status() {
+        let path = std::env::temp_dir().join(format!("roster-store-{}.db", uuid::Uuid::new_v4()));
+        let store = RunStore::open(&path).await.unwrap();
+        let spec = spec::parse("name: t\njobs:\n  - id: train\n    command: 'true'\n  - id: wait\n    command: 'true'\n").unwrap();
+        let mut run = WorkflowRun::new("r".into(), 0, spec, 0);
+        store.upsert_run(&run).await.unwrap();
+        let job = run.jobs.get_mut("train").unwrap();
+        job.state = JobState::Running;
+        job.started_at = Some(Utc::now());
+        let gpus = vec![GpuAllocation { index: 1, vram_mb: 8192 }];
+        let allocation = Allocation { cpu: 1, memory_mb: 512, gpus };
+        job.executions.push(Execution { node: 0, allocation, handle: None });
+        store.upsert_job("r", job, Some("gpu-a")).await.unwrap();
+
+        job.executions.clear();
+        job.state = JobState::Cancelled;
+        store.upsert_job("r", job, None).await.unwrap();
+        store.pool.close().await;
+        let store = RunStore::open(&path).await.unwrap();
+        let detail = store.get_run("r").await.unwrap().unwrap();
+        for run in [&detail, &store.list_runs().await.unwrap()[0]] {
+            assert_eq!(run.jobs[0].node.as_deref(), Some("gpu-a"));
+            assert_eq!(run.jobs[0].gpu_indices.as_deref(), Some(&[1][..]));
+            assert!(run.jobs[1].node.is_none() && run.jobs[1].gpu_indices.is_none());
+        }
+        let saved = store.unfinished_runs().await.unwrap();
+        assert!(saved[0].jobs.iter().all(|j| j.node.is_none() && j.allocation.is_none()));
+        store.pool.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn an_unknown_job_state_is_preserved_even_when_the_run_fails() {
         let row = RunAccumulator {
@@ -624,7 +673,7 @@ mod tests {
             created_at: "2026-01-01".into(),
             jobs: vec![JobSummary {
                 position: None, job_id: "train".into(), state: "Unrecognized".into(),
-                node: None, gpu_indices: None,
+                node: None, gpu_indices: None, execution_recorded: false,
             }],
         }.into_run_record(None);
         assert_eq!(row.status, "Failed");
@@ -679,7 +728,12 @@ mod tests {
         let positions = |row: &RunRecord| row.jobs.iter()
             .map(|j| (j.job_id.clone(), j.position)).collect::<Vec<_>>();
         assert_eq!(positions(&detail), [("z".into(), Some(1)), ("1".into(), Some(2))]);
-        assert_eq!(positions(&store.list_runs().await.unwrap()[0]), positions(&detail));
+        let runs = store.list_runs().await.unwrap();
+        assert_eq!(positions(&runs[0]), positions(&detail));
+        for run in [&runs[0], &detail] {
+            assert!(run.jobs[0].execution_recorded);
+            assert!(!run.jobs[1].execution_recorded);
+        }
 
         for (run, job, expected) in [("1", "1", "z"), ("1", "2", "1"), ("1", "z", "z"), (id.as_str(), "1", "1")] {
             let ids = store.read_log_ids(run.into(), job.into()).await.unwrap();

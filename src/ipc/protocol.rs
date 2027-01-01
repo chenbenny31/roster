@@ -210,7 +210,7 @@ mod tests {
         let run = RunSummary {
             jobs: vec![JobSummary {
                 position: Some(2), job_id: "eval".into(), state: "Running".into(),
-                node: Some("gpu-a".into()), gpu_indices: Some(vec![0]),
+                node: Some("gpu-a".into()), gpu_indices: Some(vec![0]), execution_recorded: true,
             }],
             ..RunSummary::default()
         };
@@ -220,6 +220,7 @@ mod tests {
         assert_eq!(job.position, Some(2));
         assert_eq!(job.job_id, "eval");
         assert_eq!(job.state, "Running");
+        assert!(job.execution_recorded);
         assert_eq!(job.node.as_deref(), Some("gpu-a"));
         assert_eq!(job.gpu_indices.as_deref(), Some(&[0][..]));
 
@@ -227,6 +228,7 @@ mod tests {
             r#"{"position":2,"job_id":"eval","state":"Running"}"#
         ).unwrap();
         assert!(old.node.is_none() && old.gpu_indices.is_none());
+        assert!(!old.execution_recorded);
     }
 
     #[test]

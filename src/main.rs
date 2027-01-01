@@ -580,7 +580,9 @@ fn write_runs(mut out: impl std::io::Write, runs: Vec<RunSummary>, columns: Opti
                 (Some(n), Some(pos)) => format!("{branch} {n}/{pos}"),
                 _ => format!("{branch} -"),
             };
-            let missing = if job.state == "Running" { "?" } else { "-" };
+            let expect_placement = job.execution_recorded || matches!(job.state.as_str(), "Running" | "Succeeded")
+                || job.node.is_some() || job.gpu_indices.is_some();
+            let missing = if expect_placement { "?" } else { "-" };
             let node = status_cell(job.node.as_deref().unwrap_or(missing));
             let gpu = match job.gpu_indices.as_deref() {
                 None => missing.into(),
@@ -752,6 +754,7 @@ fn write_run(mut out: impl std::io::Write, run: RunDetail, columns: Option<usize
         jobs.push(roster::store::JobSummary {
             position: job.position, job_id: job.job_id, state: job.state,
             node: job.node, gpu_indices: job.gpu_indices,
+            execution_recorded: job.started_at.is_some() || job.exit_code.is_some(),
         });
     }
     let summary = RunSummary {
@@ -870,6 +873,7 @@ mod tests {
     fn cancelling_requires_a_request_and_unfinished_work() {
         let job = |id: &str, state: &str| roster::store::JobSummary {
             job_id: id.into(), state: state.into(), position: None, node: None, gpu_indices: None,
+            execution_recorded: false,
         };
         let mut run = RunSummary {
             status: "Cancelled".into(),
@@ -897,19 +901,19 @@ mod tests {
             jobs: vec![
                 JobSummary {
                     position: Some(2), job_id: "eval".into(), state: "Running".into(),
-                    node: Some("gpu-a".into()), gpu_indices: Some(vec![0, 12]),
+                    node: Some("gpu-a".into()), gpu_indices: Some(vec![0, 12]), execution_recorded: true,
                 },
                 JobSummary {
                     position: Some(3), job_id: "cpu".into(), state: "Running".into(),
-                    node: Some("local".into()), gpu_indices: Some(vec![]),
+                    node: Some("local".into()), gpu_indices: Some(vec![]), execution_recorded: true,
                 },
                 JobSummary {
                     position: Some(4), job_id: "legacy".into(), state: "Running".into(),
-                    node: None, gpu_indices: None,
+                    node: None, gpu_indices: None, execution_recorded: false,
                 },
                 JobSummary {
                     position: None, job_id: "old\njob".into(), state: "Pending".into(),
-                    node: None, gpu_indices: None,
+                    node: None, gpu_indices: None, execution_recorded: false,
                 },
             ],
         };
@@ -919,7 +923,7 @@ mod tests {
             cancel_requested_at: None,
             jobs: vec![JobSummary {
                 position: Some(1), job_id: "step".into(), state: "Failed".into(),
-                node: None, gpu_indices: None,
+                node: None, gpu_indices: None, execution_recorded: false,
             }],
         };
         let mut out = Vec::new();
@@ -945,7 +949,7 @@ mod tests {
             cancel_requested_at: None,
             jobs: vec![roster::store::JobSummary {
                 position: Some(2), job_id: "train".into(), state: "Running".into(),
-                node: Some("gpu-a".into()), gpu_indices: Some(vec![0, 12]),
+                node: Some("gpu-a".into()), gpu_indices: Some(vec![0, 12]), execution_recorded: true,
             }],
         };
         for width in [120, 80, 64, 40, 36, 32] {
@@ -1048,6 +1052,27 @@ mod tests {
         assert!(text.contains("├─ 7/2") && !text.contains("7/1"));
         assert!(text.ends_with("7/2  Exit 17  Reason bad?input\nold  Exit 0\n"));
         assert!(text.lines().all(|line| line.width() <= 40));
+    }
+
+    #[test]
+    fn missing_placement_distinguishes_a_started_job_from_its_waiting_sibling() {
+        let run = RunDetail {
+            jobs: vec![
+                JobDetail { job_id: "train".into(), state: "Cancelled".into(),
+                    started_at: Some("2026-12-31T12:00:00Z".into()), ..Default::default() },
+                JobDetail { job_id: "eval".into(), state: "Cancelled".into(), ..Default::default() },
+                JobDetail { job_id: "probe".into(), state: "Failed".into(),
+                    exit_code: Some(17), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        write_run(&mut out, run, None, Local::now()).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let cells = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(cells.contains("train Cancelled ? ?"));
+        assert!(cells.contains("eval Cancelled - -"));
+        assert!(cells.contains("probe Failed ? ?"));
     }
 
     #[test]
