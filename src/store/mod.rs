@@ -185,6 +185,7 @@ impl RunStore {
         .bind(serde_json::to_string(&run.spec)?)
         .execute(&mut *tx)
         .await?;
+        anyhow::ensure!(inserted.rows_affected() == 1, "run {} was not saved", run.run_id);
 
         for job in run.jobs.values() {
             let job_uuid = uuid::Uuid::new_v4().to_string();
@@ -231,7 +232,9 @@ impl RunStore {
             Some(execution) => Some(serde_json::to_string(&execution.allocation)?),
             None => None,
         };
-        sqlx::query(
+        // A short job may finish before its Running write succeeds.
+        let keep_placement = job.state.is_terminal() && (node.is_none() || allocation.is_none());
+        let result = sqlx::query(
             "INSERT INTO jobs
              (run_id, job_id, state, exit_code, started_at, ended_at, log_path, node, allocation, reason, job_uuid)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -253,10 +256,10 @@ impl RunStore {
         .bind(allocation)
         .bind(&job.reason)
         .bind(new_uuid) // Only the initial insert assigns a UUID. State updates preserve it.
-        .bind(job.state.is_terminal()) // ?12 keeps the node and allocation together
+        .bind(keep_placement) // ?12 keeps the node and allocation together
         .execute(conn)
         .await?;
-
+        anyhow::ensure!(result.rows_affected() == 1, "job {run_id}/{} was not saved", job.job_id);
         Ok(())
     }
 
@@ -682,6 +685,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_exit_saves_placement_when_the_running_write_failed() {
+        let path = std::env::temp_dir().join(format!("roster-store-{}.db", uuid::Uuid::new_v4()));
+        let store = RunStore::open(&path).await.unwrap();
+        let spec = spec::parse("name: t\njobs:\n  - id: train\n    command: 'true'\n    resources: {gpu: 1}\n").unwrap();
+        let mut run = WorkflowRun::new("r".into(), 0, spec, 0);
+        store.upsert_run(&run).await.unwrap();
+        let job = run.jobs.get_mut("train").unwrap();
+        job.state = JobState::Queued;
+        store.upsert_job("r", job, None).await.unwrap();
+
+        sqlx::query("CREATE TRIGGER skip_running BEFORE UPDATE ON jobs
+                     WHEN NEW.state = 'Running' BEGIN SELECT RAISE(IGNORE); END")
+            .execute(&store.pool).await.unwrap();
+        job.state = JobState::Running;
+        job.started_at = Some(Utc::now());
+        let gpus = vec![GpuAllocation { index: 1, vram_mb: 8192 }];
+        let allocation = Allocation { cpu: 1, memory_mb: 512, gpus };
+        job.executions.push(Execution { node: 0, allocation, handle: None });
+        assert!(store.upsert_job("r", job, Some("gpu-a")).await.is_err());
+        assert_eq!(store.list_jobs("r").await.unwrap()[0].state, "Queued");
+
+        job.state = JobState::Succeeded;
+        job.ended_at = Some(Utc::now());
+        job.exit_code = Some(0);
+        store.upsert_job("r", job, Some("gpu-a")).await.unwrap();
+        let (run, jobs) = store.run_snapshot("r").await.unwrap().unwrap();
+        assert_eq!(jobs[0].state, "Succeeded");
+        assert_eq!(jobs[0].exit_code, Some(0));
+        assert_eq!(run.jobs[0].node.as_deref(), Some("gpu-a"));
+        assert_eq!(run.jobs[0].gpu_indices.as_deref(), Some(&[1][..]));
+        store.pool.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
     async fn finished_placement_is_visible_only_to_status() {
         let path = std::env::temp_dir().join(format!("roster-store-{}.db", uuid::Uuid::new_v4()));
         let store = RunStore::open(&path).await.unwrap();
@@ -838,6 +876,31 @@ mod tests {
         assert!(store.get_run("run-1").await.unwrap().is_none());
         assert!(store.list_jobs("run-1").await.unwrap().is_empty());
         std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn a_skipped_insert_rolls_back_the_entire_submission() {
+        let spec = spec::parse("name: t\njobs:\n  - id: a\n    command: 'true'\n  - id: b\n    command: 'true'\n").unwrap();
+        let run = WorkflowRun::new("run-1".into(), 0, spec, 0);
+
+        for trigger in [
+            "CREATE TRIGGER skip BEFORE INSERT ON runs BEGIN SELECT RAISE(IGNORE); END",
+            "CREATE TRIGGER skip BEFORE INSERT ON jobs
+             WHEN EXISTS (SELECT 1 FROM jobs WHERE run_id = NEW.run_id)
+             BEGIN SELECT RAISE(IGNORE); END",
+        ] {
+            let path = std::env::temp_dir().join(format!("roster-store-{}.db", uuid::Uuid::new_v4()));
+            let store = RunStore::open(&path).await.unwrap();
+            sqlx::query(trigger).execute(&store.pool).await.unwrap();
+            assert!(store.upsert_run(&run).await.is_err(), "{trigger}");
+            assert!(store.get_run("run-1").await.unwrap().is_none());
+            assert!(store.list_jobs("run-1").await.unwrap().is_empty());
+            sqlx::query("DROP TRIGGER skip").execute(&store.pool).await.unwrap();
+            store.upsert_run(&run).await.unwrap();
+            assert_eq!(store.list_jobs("run-1").await.unwrap().len(), 2);
+            store.pool.close().await;
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[tokio::test]
