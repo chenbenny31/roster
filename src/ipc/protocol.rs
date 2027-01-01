@@ -31,6 +31,7 @@ pub enum Request {
     Ps,
     Status { run_id: String },
     Logs { run_id: String, job_id: String },
+    LogByUuid { job_uuid: String },
     Cancel { run_id: String },
     Info, // this machine's daemon, for `roster info`/`stop`/`node add` and the tunnel health check
     Nodes, // the nodes this daemon places jobs on, for `roster node ls` and `roster info NODE`
@@ -238,6 +239,11 @@ mod tests {
 
     #[test]
     fn log_round_trip() {
+        let id = "90d6d753-67a6-42de-91b1-5b74fa24e76a";
+        let request = Request::LogByUuid { job_uuid: id.into() };
+        let Request::LogByUuid { job_uuid } = round_trip_request(request) else { panic!() };
+        assert_eq!(job_uuid, id);
+
         let request = Request::LogTail { run_id: "abc".into(), job_id: "preprocess".into(), bytes: 4096 };
         let Request::LogTail { job_id, bytes, .. } = round_trip_request(request) else { panic!() };
         assert_eq!((job_id.as_str(), bytes), ("preprocess", 4096));

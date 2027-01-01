@@ -107,8 +107,8 @@ async fn handle_submit(spec_yaml: String, state: Arc<DaemonState>) -> Response {
 const LOG_BYTES: u64 = 1 << 20;
 
 /// A job's log, read by the node that ran it, so nobody needs to log in there
-async fn handle_logs(state: Arc<DaemonState>, run_id: String, job_id: String) -> Response {
-    let (run_id, job_id) = match state.store.read_log_ids(run_id, job_id).await {
+async fn handle_logs(state: &DaemonState, target: anyhow::Result<(String, String)>) -> Response {
+    let (run_id, job_id) = match target {
         Ok(ids) => ids,
         Err(error) => return Response::Error { message: error.to_string() },
     };
@@ -374,7 +374,12 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                 },
             }
         },
-        Request::Logs { run_id, job_id } => handle_logs(state, run_id, job_id).await,
+        Request::Logs { run_id, job_id } => {
+            handle_logs(&state, state.store.read_log_ids(run_id, job_id).await).await
+        },
+        Request::LogByUuid { job_uuid } => {
+            handle_logs(&state, state.store.read_job_uuid(&job_uuid).await).await
+        },
         Request::Info => handle_info(state).await,
         Request::Nodes => handle_nodes(state).await,
         Request::ClearGpu { node, gpu } => handle_clear_gpu(state, node, gpu).await,

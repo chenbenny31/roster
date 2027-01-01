@@ -104,8 +104,8 @@ enum Command {
     /// Print the end of a job's log (up to 1 MB), read on the node that ran it
     #[command(alias = "logs")]
     Log {
-        #[arg(value_name = "RUN/JOB",
-              help = "Run number/job name or UUID/job name. Use 1/2 for run 1's second job in YAML order")]
+        #[arg(value_name = "RUN/JOB|JOB_UUID",
+              help = "Full job UUID, run number/job name or run UUID/job name. Use 1/2 for run 1's second job in YAML order")]
         id: String,
     },
     /// Cancel a run
@@ -236,10 +236,15 @@ async fn main() -> anyhow::Result<()> {
             }
         },
         Command::Log { id } => {
-            let (run_id, job_id) = id.split_once('/')
-                .filter(|(run, job)| !run.is_empty() && !job.is_empty())
-                .context("log requires RUN/JOB, e.g. roster log 1/2")?;
-            let request = Request::Logs { run_id: run_id.into(), job_id: job_id.into() };
+            let request = match id.split_once('/') {
+                Some((run, job)) if !run.is_empty() && !job.is_empty() => {
+                    Request::Logs { run_id: run.into(), job_id: job.into() }
+                }
+                None if id.len() == uuid::fmt::Hyphenated::LENGTH && uuid::Uuid::try_parse(&id).is_ok() => {
+                    Request::LogByUuid { job_uuid: id }
+                }
+                _ => bail!("log requires RUN/JOB or a full job UUID, e.g. roster log 1/2"),
+            };
             match client::send(request).await? {
                 // A closed pipe, e.g. roster log ... | head, ends the output.
                 Response::Log { text } => { let _ = std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes()); }
