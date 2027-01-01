@@ -293,12 +293,20 @@ async fn status_pairs_placement_with_the_declared_job() {
     let allocation = Allocation { cpu: 1, memory_mb: 64, gpus };
     job.executions.push(Execution { node: 0, allocation, handle: None });
     store.upsert_job("run-1", job, Some("gpu-a")).await.unwrap();
+    store.record_cancel("run-1").await.unwrap();
+    let requested = store.cancellation_time("run-1").await.unwrap().unwrap();
 
     let resources = SystemResources { cpu_cores: 1, memory_mb: 64, gpus: vec![] };
     let (state, _) = DaemonState::new(resources, vec![], vec![], store);
+    let overview = dispatch(Request::Ps, state.clone()).await;
+    let Response::PsResult { runs } = overview else { panic!("expected overview") };
+    assert_eq!(runs[0].cancel_requested_at.as_ref(), Some(&requested));
+
     let reply = dispatch(Request::Status { run_id: seq.to_string() }, state).await;
     let Response::StatusResult { run } = reply else { panic!("expected run details") };
     let [train, eval] = run.jobs.as_slice() else { panic!("expected both jobs") };
+    assert_eq!(run.cancel_requested_at, Some(requested));
+    assert_eq!(train.state, "Running");
     assert_eq!((train.job_id.as_str(), train.position), ("train", Some(1)));
     assert_eq!(train.node.as_deref(), Some("gpu-a"));
     assert_eq!(train.gpu_indices.as_deref(), Some(&[3][..]));
@@ -321,6 +329,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                         run_id: row.run_id,
                         workflow_name: row.workflow_name,
                         status: row.status,
+                        cancel_requested_at: row.cancel_requested_at,
                         jobs: row.jobs,
                     }).collect(),
                 },
@@ -343,6 +352,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
                     workflow_name: run_row.workflow_name,
                     status: run_row.status,
                     created_at: run_row.created_at,
+                    cancel_requested_at: run_row.cancel_requested_at,
                     // run_snapshot builds one detail per summary, in the same order.
                     jobs: job_rows.into_iter().zip(run_row.jobs).map(|(j, summary)| JobDetail {
                         position: summary.position,

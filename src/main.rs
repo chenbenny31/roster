@@ -553,6 +553,16 @@ fn write_placement(out: &mut impl std::io::Write, node: &str, gpu: &str, limit: 
     writeln!(out, "{line}")
 }
 
+fn run_label(run: &RunSummary) -> &str {
+    if run.cancel_requested_at.is_some() && run.jobs.iter().any(|job| {
+        JobState::from_str(&job.state).is_some_and(|state| !state.is_terminal())
+    }) {
+        "Cancelling"
+    } else {
+        &run.status
+    }
+}
+
 fn write_runs(mut out: impl std::io::Write, runs: Vec<RunSummary>, columns: Option<usize>) -> std::io::Result<()> {
     if runs.is_empty() {
         return writeln!(out, "No runs yet.");
@@ -561,7 +571,7 @@ fn write_runs(mut out: impl std::io::Write, runs: Vec<RunSummary>, columns: Opti
     let mut rows = vec![["SeqID".into(), "NAME".into(), "STATE".into(), "NODE".into(), "GPU".into(), "UUID".into()]];
     for run in runs {
         let id = run.seq_id.map_or_else(|| "-".into(), |n| n.to_string());
-        rows.push([id, status_cell(&run.workflow_name), status_cell(&run.status), "-".into(), "-".into(), run.run_id]);
+        rows.push([id, status_cell(&run.workflow_name), status_cell(run_label(&run)), "-".into(), "-".into(), run.run_id]);
 
         let count = run.jobs.len();
         for (i, job) in run.jobs.into_iter().enumerate() {
@@ -745,7 +755,8 @@ fn write_run(mut out: impl std::io::Write, run: RunDetail, columns: Option<usize
         });
     }
     let summary = RunSummary {
-        seq_id: run.seq_id, run_id: run.run_id, workflow_name: run.workflow_name, status: run.status, jobs,
+        seq_id: run.seq_id, run_id: run.run_id, workflow_name: run.workflow_name, status: run.status,
+        cancel_requested_at: run.cancel_requested_at, jobs,
     };
     write_runs(&mut out, vec![summary], columns)?;
     if !notes.is_empty() { writeln!(out)?; }
@@ -847,11 +858,32 @@ mod tests {
         let run = RunSummary {
             seq_id: None, workflow_name: "train\nx".into(),
             status: "Succeeded".into(), run_id: uuid.into(), jobs: Vec::new(),
+            cancel_requested_at: None,
         };
         write_runs(&mut out, vec![run], None).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), format!(
             "SeqID  NAME     STATE      NODE  GPU  UUID\n-      train?x  Succeeded  -     -    {uuid}\n"
         ));
+    }
+
+    #[test]
+    fn cancelling_requires_a_request_and_unfinished_work() {
+        let job = |id: &str, state: &str| roster::store::JobSummary {
+            job_id: id.into(), state: state.into(), position: None, node: None, gpu_indices: None,
+        };
+        let mut run = RunSummary {
+            status: "Cancelled".into(),
+            jobs: vec![job("train", "Running"), job("eval", "Cancelled")],
+            ..Default::default()
+        };
+        assert_eq!(run_label(&run), "Cancelled");
+        run.cancel_requested_at = Some("2026-12-31T12:00:00Z".into());
+        for state in ["Pending", "Queued", "Running"] {
+            run.jobs[0].state = state.into();
+            assert_eq!(run_label(&run), "Cancelling");
+        }
+        run.jobs[0].state = "Cancelled".into();
+        assert_eq!(run_label(&run), "Cancelled");
     }
 
     #[test]
@@ -861,6 +893,7 @@ mod tests {
         let run = RunSummary {
             seq_id: Some(12), workflow_name: "train".into(),
             status: "Running".into(), run_id: "uuid".into(),
+            cancel_requested_at: None,
             jobs: vec![
                 JobSummary {
                     position: Some(2), job_id: "eval".into(), state: "Running".into(),
@@ -883,6 +916,7 @@ mod tests {
         let past = RunSummary {
             seq_id: None, workflow_name: "past".into(),
             status: "Failed".into(), run_id: "older".into(),
+            cancel_requested_at: None,
             jobs: vec![JobSummary {
                 position: Some(1), job_id: "step".into(), state: "Failed".into(),
                 node: None, gpu_indices: None,
@@ -908,6 +942,7 @@ mod tests {
         let run = || RunSummary {
             seq_id: Some(12), run_id: uuid.into(), workflow_name: "训练".repeat(10),
             status: "Running".into(),
+            cancel_requested_at: None,
             jobs: vec![roster::store::JobSummary {
                 position: Some(2), job_id: "train".into(), state: "Running".into(),
                 node: Some("gpu-a".into()), gpu_indices: Some(vec![0, 12]),

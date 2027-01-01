@@ -104,6 +104,8 @@ pub struct RunSummary {
     pub run_id:        String,
     pub workflow_name: String,
     pub status:        String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_requested_at: Option<String>,
     pub jobs:          Vec<JobSummary>,
 }
 
@@ -133,6 +135,8 @@ pub struct RunDetail {
     pub workflow_name: String,
     pub status:        String,
     pub created_at:    String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_requested_at: Option<String>,
     pub jobs:          Vec<JobDetail>,
 }
 
@@ -249,11 +253,13 @@ mod tests {
         let summary: RunSummary = serde_json::from_str(json).unwrap();
         let detail: RunDetail = serde_json::from_str(json).unwrap();
         assert_eq!(summary.seq_id, None);
+        assert!(summary.cancel_requested_at.is_none());
         assert!(summary.jobs.is_empty());
         assert_eq!(detail.seq_id, None);
         assert_eq!(detail.run_id, "abc-123");
         assert_eq!(detail.workflow_name, "train");
         assert_eq!(detail.status, "");
+        assert!(detail.cancel_requested_at.is_none());
     }
 
     #[test]
