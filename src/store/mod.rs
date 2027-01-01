@@ -49,6 +49,7 @@ pub struct RunRecord {
     pub workflow_name: String,
     pub status:        String,
     pub created_at:    String,
+    pub cancel_requested_at: Option<String>, // First saved request, even while a job is running.
     pub jobs:          Vec<JobSummary>,
 }
 
@@ -326,7 +327,7 @@ impl RunStore {
     pub async fn list_runs(&self) -> anyhow::Result<Vec<RunRecord>> {
         let mut tx = self.pool.begin().await?;
         let runs = sqlx::query(
-            "SELECT rowid AS seq_id, run_id, workflow_name, created_at, spec_json
+            "SELECT rowid AS seq_id, run_id, workflow_name, created_at, spec_json, cancelled_at
              FROM runs ORDER BY created_at DESC, run_id",
         )
         .fetch_all(&mut *tx)
@@ -349,7 +350,7 @@ impl RunStore {
 
         let mut result = Vec::with_capacity(runs.len());
         for (accumulator, row) in pending.into_iter().zip(runs) {
-            let mut run = accumulator.into_run_record();
+            let mut run = accumulator.into_run_record(row.try_get("cancelled_at")?);
             run.order_jobs(&row);
             result.push(run);
         }
@@ -418,7 +419,7 @@ impl RunStore {
             return Ok(None);
         }
 
-        let saved = sqlx::query("SELECT spec_json FROM runs WHERE run_id = ?")
+        let saved = sqlx::query("SELECT spec_json, cancelled_at FROM runs WHERE run_id = ?")
             .bind(run_id)
             .fetch_one(&mut *tx)
             .await?;
@@ -433,7 +434,7 @@ impl RunStore {
             }
         }
 
-        let mut run = accumulator.into_run_record();
+        let mut run = accumulator.into_run_record(saved.try_get("cancelled_at")?);
         run.order_jobs(&saved);
         let mut jobs = Vec::with_capacity(run.jobs.len());
         for job in &run.jobs {
@@ -522,7 +523,7 @@ impl RunAccumulator {
         }
     }
 
-    fn into_run_record(self) -> RunRecord {
+    fn into_run_record(self, cancel_requested_at: Option<String>) -> RunRecord {
         let states = self.jobs.iter().map(|job| {
             JobState::from_str(&job.state).unwrap_or_else(|| {
                 tracing::warn!(
@@ -541,6 +542,7 @@ impl RunAccumulator {
             workflow_name: self.workflow_name,
             status,
             created_at:    self.created_at,
+            cancel_requested_at,
             jobs:          self.jobs,
         }
     }
@@ -624,7 +626,7 @@ mod tests {
                 position: None, job_id: "train".into(), state: "Unrecognized".into(),
                 node: None, gpu_indices: None,
             }],
-        }.into_run_record();
+        }.into_run_record(None);
         assert_eq!(row.status, "Failed");
         assert_eq!(row.jobs[0].state, "Unrecognized");
     }
@@ -743,6 +745,7 @@ mod tests {
         let mut run = WorkflowRun::new("r".into(), 0, spec, 0);
         store.upsert_run(&run).await.unwrap();
         assert!(store.cancellation_time("r").await.unwrap().is_none());
+        assert!(store.get_run("r").await.unwrap().unwrap().cancel_requested_at.is_none());
         assert!(store.record_cancel("missing").await.is_err());
 
         store.record_cancel("r").await.unwrap();
@@ -754,6 +757,10 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].cancelled_at.as_ref(), Some(&first));
         assert_eq!(saved[0].jobs[0].row.state, "Pending");
+        let (detail, jobs) = store.run_snapshot("r").await.unwrap().unwrap();
+        assert_eq!(detail.cancel_requested_at.as_ref(), Some(&first));
+        assert_eq!(detail.status, "Pending");
+        assert_eq!(jobs[0].state, "Pending");
 
         store.record_cancel("r").await.unwrap();
         assert!(store.upsert_run(&run).await.is_err());
@@ -761,6 +768,9 @@ mod tests {
         job.state = JobState::Cancelled;
         store.upsert_job("r", job, None).await.unwrap();
         assert!(store.unfinished_runs().await.unwrap().is_empty());
+        let runs = store.list_runs().await.unwrap();
+        assert_eq!(runs[0].cancel_requested_at.as_ref(), Some(&first));
+        assert_eq!(runs[0].status, "Cancelled");
         assert_eq!(store.cancellation_time("r").await.unwrap(), Some(first));
         store.pool.close().await;
         std::fs::remove_file(&path).unwrap();
