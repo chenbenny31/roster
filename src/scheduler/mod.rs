@@ -518,9 +518,9 @@ async fn advance_queued(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobE
                     }
                     to_write.push((outcome.run_id, outcome.job_id));
                 }
-                // the request never left, so the job can wait for another node
-                Err(ExecutorError::Unreachable(reason)) => {
-                    tracing::debug!(run_id = %outcome.run_id, job_id = %outcome.job_id, %reason, "node unreachable, job stays Queued");
+                // No request was sent, or the worker explicitly refused it before starting.
+                Err(error @ (ExecutorError::Unreachable(_) | ExecutorError::Stopping)) => {
+                    tracing::debug!(run_id = %outcome.run_id, job_id = %outcome.job_id, %error, "job stays Queued");
                     release(&mut pools, &holder, &outcome.executions);
                 }
                 // the node holds a card for another job; those cards stay out of placement until the next
@@ -716,6 +716,63 @@ async fn advance_running(state: &Arc<DaemonState>, event_sender: &SpmcSender<Job
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stopping_refuses_a_launch_but_a_lost_reply_keeps_the_booking() {
+        use crate::executor::remote::RemoteExecutor;
+        use crate::ipc::protocol::Response;
+        use crate::resource::discovery::SystemResources;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let id = uuid::Uuid::new_v4();
+        let socket = PathBuf::from(format!("\0roster-launch-{id}"));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let worker = tokio::spawn(async move {
+            for reply in [Some(Response::Busy { reason: "in use".into() }), Some(Response::Stopping { pid: 42 }), None] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut stream).read_line(&mut line).await.unwrap();
+                assert!(matches!(serde_json::from_str::<Request>(&line).unwrap(), Request::Launch { .. }));
+                if let Some(reply) = reply {
+                    let line = format!("{}\n", serde_json::to_string(&reply).unwrap());
+                    stream.write_all(line.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let path = std::env::temp_dir().join(format!("roster-launch-{id}.db"));
+        let store = crate::store::RunStore::open(&path).await.unwrap();
+        let spec = crate::workflow::spec::parse("name: r\njobs:\n  - id: train\n    command: 'true'\n").unwrap();
+        let mut run = WorkflowRun::new("r".into(), 1, spec, 1);
+        run.jobs.get_mut("train").unwrap().state = JobState::Queued;
+        store.upsert_run(&run).await.unwrap();
+        let resources = SystemResources { cpu_cores: 1, memory_mb: 1024, gpus: vec![] };
+        let config = crate::node::NodeConfig { name: "a".into(), ssh: None, socket: None };
+        let (mut nodes, pools) = crate::node::connect(vec![config], &resources).await.unwrap();
+        let online = Arc::new(AtomicBool::new(true));
+        nodes[0].executor = Arc::new(RemoteExecutor::new(socket, online.clone()));
+        let (state, tx) = DaemonState::new(resources, nodes, pools, store);
+        state.runs.lock().await.insert("r".into(), run);
+
+        // Busy and Stopping both decline the job. Only Stopping excludes the worker.
+        for eligible in [true, false] {
+            advance_queued(&state, &tx).await;
+            assert_eq!(online.load(Ordering::Relaxed), eligible);
+            assert_eq!(state.runs.lock().await["r"].jobs["train"].state, JobState::Queued);
+            assert_eq!(state.pools.lock().await[0].available_cpu, 1);
+        }
+
+        online.store(true, Ordering::Relaxed); // simulate a fresh health check
+        advance_queued(&state, &tx).await;
+        assert_eq!(state.pools.lock().await[0].available_cpu, 0);
+        let job = state.runs.lock().await["r"].jobs["train"].clone();
+        assert!(!job.can_launch());
+        assert_eq!(job.executions[0].handle.as_ref().unwrap().host_pid, 0);
+        worker.await.unwrap();
+        drop(state);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn a_failed_job_is_explained_by_the_end_of_its_log() {

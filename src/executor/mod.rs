@@ -89,6 +89,10 @@ pub enum ExecutorError {
     #[error("rejected: {0}")]
     Rejected(String),
 
+    /// This worker declined the launch because it is shutting down.
+    #[error("worker is stopping")]
+    Stopping,
+
     /// The node holds one of the cards for another job; unlike Rejected, the job may go there later
     #[error("busy: {0}")]
     Busy(String),

@@ -54,6 +54,7 @@ pub enum Request {
 #[serde(tag = "type")]
 pub enum Response {
     Pong,
+    Stopping { pid: u32 }, // A Launch receiving this reply was refused before execution.
     Submitted { run_id: String, seq_id: Option<i64> },
     PsResult { runs: Vec<RunSummary>},
     StatusResult { run: RunDetail },

@@ -75,6 +75,10 @@ impl Executor for RemoteExecutor {
         let host_pid = match self.exchange(stream, request, Duration::from_secs(10)).await {
             Ok(Response::Launched { host_pid }) => host_pid,
             Ok(Response::Rejected { reason }) => return Err(ExecutorError::Rejected(reason)),
+            Ok(Response::Stopping { .. }) => {
+                self.online.store(false, Ordering::Relaxed);
+                return Err(ExecutorError::Stopping);
+            }
             Ok(Response::Busy { reason }) => return Err(ExecutorError::Busy(reason)),
             Ok(other) => return Err(ExecutorError::Remote(format!("unexpected reply: {:?}", other))),
             Err(ExecutorError::Unreachable(reason)) => {
