@@ -59,6 +59,9 @@ impl Executor for ShellExecutor {
             (Some(unit), Some(exit_file)) => {
                 let mut command = Command::new("systemd-run");
                 command.args(["--user", "--scope", "--quiet", "--collect", "--slice", SLICE, "--unit", unit]);
+                if supports_expand_environment().await.map_err(ExecutorError::SpawnFailed)? {
+                    command.arg("--expand-environment=no");
+                }
                 command.args(["-p", "TimeoutStopSec=5", "sh", "-c", EXIT_WRAPPER, "roster", &job.spec.command]);
                 command.arg(exit_file);
                 command
@@ -296,6 +299,20 @@ pub fn scopes_available() -> bool {
     })
 }
 
+/// systemd-run 258+ expands scope arguments before sh sees them. Older workers may lack the switch.
+/// Cache a successful check per daemon and retry a failed check on the next launch.
+async fn supports_expand_environment() -> std::io::Result<bool> {
+    static SUPPORTED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    SUPPORTED.get_or_try_init(|| async {
+        let help = tokio::process::Command::new("systemd-run").arg("--help").output().await?;
+        let options = String::from_utf8_lossy(&help.stdout);
+        if !help.status.success() || !options.contains("--scope") {
+            return Err(std::io::Error::other("could not read systemd-run options"));
+        }
+        Ok(options.contains("--expand-environment="))
+    }).await.copied()
+}
+
 /// Words sh runs itself, so there's no file to look for
 const SHELL_WORDS: &[&str] = &[
     ".", ":", "[", "alias", "break", "case", "cd", "command", "continue", "eval", "exec", "exit", "export",
@@ -424,6 +441,17 @@ mod tests {
         let log_path = job_log_path(&run, "echo-job");
         let contents = fs::read_to_string(&log_path).unwrap();
         assert!(contents.contains("hello_roster"));
+    }
+
+    #[tokio::test]
+    async fn only_the_job_shell_expands_dollar_expressions() {
+        let run = run_id("test-run-expansion");
+        let job = make_job("train", r#"OUT=/scratch/run7; printf '%s\n' "${OUT}/ckpt" '${paths.root}' '$$'"#);
+        let handle = ShellExecutor.launch(&run, &job, &cpu_only_placement()).await.unwrap();
+        let code = tokio::time::timeout(Duration::from_secs(5), wait_exit(&ShellExecutor, &handle)).await.unwrap();
+        assert_eq!(code, 0);
+        let log = fs::read_to_string(job_log_path(&run, "train")).unwrap();
+        assert_eq!(log, "/scratch/run7/ckpt\n${paths.root}\n$$\n");
     }
 
     #[tokio::test]
