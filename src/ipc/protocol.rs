@@ -36,6 +36,7 @@ pub enum Request {
     },
     Logs { run_id: String, job_id: String },
     LogByUuid { job_uuid: String },
+    Follow { id: String, offset: u64 }, // controller resolves the same selectors as log
     Cancel { run_id: String },
     Info, // this machine's daemon, for `roster info`/`stop`/`node add` and the tunnel health check
     Nodes, // the nodes this daemon places jobs on, for `roster node ls` and `roster info NODE`
@@ -48,6 +49,7 @@ pub enum Request {
     Launch { run_id: String, job: JobSpec, allocation: Allocation },
     Poll   { run_id: String, job_id: String },
     Kill   { run_id: String, job_id: String },
+    ReadLog { run_id: String, job_id: String, offset: u64 }, // one bounded read on the worker
     LogTail { run_id: String, job_id: String, bytes: u64 }, // the end of a job's log, for `roster logs` and failure reasons
 }
 
@@ -60,6 +62,7 @@ pub enum Response {
     PsResult { runs: Vec<RunSummary>},
     StatusResult { run: RunDetail },
     Log { text: String }, // the end of a job's log, read on the node that ran it
+    LogChunk { data: Vec<u8>, done: bool }, // only the controller can confirm the end
     Cancelled { run_id: String, stopped: usize, waiting: usize, errors: Vec<String> }, // running jobs stopped, jobs that hadn't started, stops that failed
     Error { message: String },
     Info(NodeInfo),

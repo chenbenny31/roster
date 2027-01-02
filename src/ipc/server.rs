@@ -142,12 +142,32 @@ async fn handle_submit(spec_yaml: String, state: Arc<DaemonState>) -> Response {
     Response::Submitted { run_id, seq_id: Some(seq_id) }
 }
 
-/// This machine's daemon: identity, inventory, and the jobs it runs as controller or worker
-/// How much of a log `roster logs` prints; training logs can be gigabytes
+/// The one-shot `roster log` tail. Following starts at byte zero instead.
 const LOG_BYTES: u64 = 1 << 20;
 
+/// Keep byte offsets exact even when a chunk splits a line or a UTF-8 character.
+async fn read_chunk(path: &std::path::Path, offset: u64) -> anyhow::Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let mut file = tokio::fs::File::open(path).await?;
+    if offset > file.metadata().await?.len() {
+        anyhow::bail!("log truncated while following");
+    }
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    let mut data = Vec::new();
+    file.take(16 * 1024).read_to_end(&mut data).await?;
+    Ok(data)
+}
+
+fn log_chunk(result: anyhow::Result<Vec<u8>>, terminal: bool) -> Response {
+    match result {
+        Ok(data) => Response::LogChunk { done: terminal && data.is_empty(), data },
+        Err(error) => Response::Error { message: format!("cannot follow log: {error}") },
+    }
+}
+
 /// A job's log, read by the node that ran it, so nobody needs to log in there
-async fn handle_logs(state: &DaemonState, target: anyhow::Result<(String, String)>) -> Response {
+async fn handle_logs(state: &DaemonState, target: anyhow::Result<(String, String)>, offset: Option<u64>) -> Response {
     let (run_id, job_id) = match target {
         Ok(ids) => ids,
         Err(error) => return Response::Error { message: error.to_string() },
@@ -159,13 +179,33 @@ async fn handle_logs(state: &DaemonState, target: anyhow::Result<(String, String
     let Some(job) = job_rows.into_iter().find(|j| j.job_id == job_id) else {
         return Response::Error { message: format!("job '{}' not found in run '{}'", job_id, run_id) };
     };
+    let terminal = JobState::from_str(&job.state).is_some_and(|s| s.is_terminal());
     let Some(path) = job.log_path else {
+        if offset.is_some() {
+            if terminal {
+                return Response::Error { message: format!("job is {} and has no log", job.state) };
+            }
+            return Response::LogChunk { data: vec![], done: false };
+        }
         return Response::Error { message: "log not available yet".into() };
     };
     // the stored path names the node: its ssh target and a path under HOME, or a path on this machine
     let Some(node) = state.nodes.iter().find(|node| log_path(node, &run_id, &job_id).to_string_lossy() == path) else {
         return Response::Error { message: format!("the node that ran it is no longer in nodes.yaml; its log was {}", path) };
     };
+    if let Some(offset) = offset {
+        if node.ssh.is_none() {
+            return log_chunk(read_chunk(std::path::Path::new(&path), offset).await, terminal);
+        }
+        let request = Request::ReadLog { run_id, job_id, offset };
+        return match timeout(Duration::from_secs(8), node.request(request)).await {
+            Ok(Ok(Response::LogChunk { data, .. })) => log_chunk(Ok(data), terminal),
+            Ok(Ok(error @ Response::Error { .. })) => error,
+            Ok(Ok(_)) => Response::Error { message: "unexpected worker log reply".into() },
+            Ok(Err(e)) => Response::Error { message: format!("cannot read log on {}: {e}", node.name) },
+            Err(_) => Response::Error { message: format!("log request to {} timed out", node.name) },
+        };
+    }
     match node.executor.tail(&run_id, &job_id, LOG_BYTES).await {
         Ok(text) => Response::Log { text },
         Err(error) => Response::Error { message: format!("can't read the log on {}: {}", node.name, error) },
@@ -432,6 +472,7 @@ async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
     // Keep status and logs available. New operations need admission by default.
     if matches!(request,
         Request::Ping | Request::Ps | Request::Status { .. } | Request::Logs { .. }
+        | Request::Follow { .. } | Request::ReadLog { .. }
         | Request::LogByUuid { .. } | Request::Nodes | Request::Poll { .. } | Request::LogTail { .. }
     ) {
         return handle_request(request, state).await;
@@ -507,10 +548,24 @@ async fn handle_request(request: Request, state: Arc<DaemonState>) -> Response {
             }
         },
         Request::Logs { run_id, job_id } => {
-            handle_logs(&state, state.store.read_log_ids(run_id, job_id).await).await
+            handle_logs(&state, state.store.read_log_ids(run_id, job_id).await, None).await
         },
         Request::LogByUuid { job_uuid } => {
-            handle_logs(&state, state.store.read_job_uuid(&job_uuid).await).await
+            handle_logs(&state, state.store.read_job_uuid(&job_uuid).await, None).await
+        },
+        Request::Follow { id, offset } => {
+            let target = match id.split_once('/') {
+                Some((run, job)) => state.store.read_log_ids(run.into(), job.into()).await,
+                None => state.store.read_job_uuid(&id).await,
+            };
+            handle_logs(&state, target, Some(offset)).await
+        },
+        Request::ReadLog { run_id, job_id, offset } => {
+            if uuid::Uuid::try_parse(&run_id).is_err() || job_id.is_empty() || job_id.contains('/') {
+                return Response::Error { message: "invalid log identifier".into() };
+            }
+            let path = crate::paths::job_log_path(&run_id, &job_id);
+            log_chunk(read_chunk(&path, offset).await, false)
         },
         Request::Info => handle_info(state).await,
         Request::Nodes => handle_nodes(state).await,
@@ -541,6 +596,21 @@ mod tests {
     use crate::event::JobEvent;
     use crate::resource::discovery::SystemResources;
     use crate::store::RunStore;
+
+    #[tokio::test]
+    async fn follow_drains_the_final_bytes_before_stopping() {
+        let path = std::env::temp_dir().join(format!("roster-log-{}", uuid::Uuid::new_v4()));
+        let size = 16 * 1024;
+        std::fs::write(&path, vec![0xff; size + 1]).unwrap();
+        assert_eq!(read_chunk(&path, 0).await.unwrap().len(), size);
+        let last = log_chunk(read_chunk(&path, size as u64).await, true);
+        assert!(matches!(last, Response::LogChunk { data, done: false } if data == [0xff]));
+        let end = size as u64 + 1;
+        assert!(matches!(log_chunk(read_chunk(&path, end).await, false), Response::LogChunk { done: false, .. }));
+        assert!(matches!(log_chunk(read_chunk(&path, end).await, true), Response::LogChunk { done: true, .. }));
+        assert!(read_chunk(&path, end + 1).await.is_err());
+        std::fs::remove_file(path).unwrap();
+    }
 
     async fn next(lines: &mut Lines<BufReader<OwnedReadHalf>>) -> Response {
         let line = timeout(Duration::from_secs(3), lines.next_line()).await.unwrap().unwrap().unwrap();

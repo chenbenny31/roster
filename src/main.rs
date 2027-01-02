@@ -121,9 +121,11 @@ enum Command {
               help = "Run number, full run or job UUID, or RUN/JOB. Use 1/2 for run 1's second job in YAML order")]
         id: Option<String>,
     },
-    /// Print the end of a job's log (up to 1 MB), read on the node that ran it
+    /// Print the last 1 MiB of a job's log, or follow it from the beginning
     #[command(alias = "logs")]
     Log {
+        #[arg(short, long, help = "Read from the beginning and follow until the job ends")]
+        follow: bool,
         #[arg(value_name = "RUN/JOB|JOB_UUID",
               help = "Full job UUID, run number/job name or run UUID/job name. Use 1/2 for run 1's second job in YAML order")]
         id: String,
@@ -272,7 +274,8 @@ async fn main() -> anyhow::Result<()> {
                 _ => bail!("unexpected status reply"),
             }
         },
-        Command::Log { id } => {
+        Command::Log { id, follow: true } => follow_log(id).await?,
+        Command::Log { id, follow: false } => {
             let request = match id.split_once('/') {
                 Some((run, job)) if !run.is_empty() && !job.is_empty() => {
                     Request::Logs { run_id: run.into(), job_id: job.into() }
@@ -901,6 +904,34 @@ async fn node_statuses() -> anyhow::Result<Vec<NodeStatus>> {
     }
 }
 
+async fn follow_log(id: String) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    let mut offset = 0;
+    loop {
+        let request = Request::Follow { id: id.clone(), offset };
+        let reply = tokio::time::timeout(Duration::from_secs(10), client::send(request)).await
+            .context("log request timed out")??;
+        match reply {
+            Response::LogChunk { data, done } => {
+                if data.is_empty() {
+                    if done { return Ok(()); }
+                    sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                let mut out = std::io::stdout().lock();
+                if let Err(error) = out.write_all(&data).and_then(|_| out.flush()) {
+                    if error.kind() == std::io::ErrorKind::BrokenPipe { return Ok(()); }
+                    return Err(error.into());
+                }
+                offset += data.len() as u64;
+            }
+            Response::Error { message } => bail!("{message}"),
+            other => bail!("unexpected log reply: {other:?}"),
+        }
+    }
+}
+
 async fn watch(node: Option<String>) -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -1290,7 +1321,9 @@ mod tests {
     fn log_accepts_both_spellings() {
         for name in ["log", "logs"] {
             let cli = Cli::try_parse_from(["roster", name, "r/train"]).unwrap();
-            assert!(matches!(cli.command, Command::Log { id } if id == "r/train"));
+            assert!(matches!(cli.command, Command::Log { id, follow: false } if id == "r/train"));
+            let cli = Cli::try_parse_from(["roster", name, "-f", "1/2"]).unwrap();
+            assert!(matches!(cli.command, Command::Log { id, follow: true } if id == "1/2"));
         }
     }
 
