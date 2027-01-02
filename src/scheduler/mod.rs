@@ -722,7 +722,7 @@ mod tests {
         use crate::executor::remote::RemoteExecutor;
         use crate::ipc::protocol::Response;
         use crate::resource::discovery::SystemResources;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicU64, Ordering};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let id = uuid::Uuid::new_v4();
@@ -750,20 +750,20 @@ mod tests {
         let resources = SystemResources { cpu_cores: 1, memory_mb: 1024, gpus: vec![] };
         let config = crate::node::NodeConfig { name: "a".into(), ssh: None, socket: None };
         let (mut nodes, pools) = crate::node::connect(vec![config], &resources).await.unwrap();
-        let online = Arc::new(AtomicBool::new(true));
-        nodes[0].executor = Arc::new(RemoteExecutor::new(socket, online.clone()));
+        let failures = Arc::new(AtomicU64::new(0));
+        nodes[0].executor = Arc::new(RemoteExecutor::new(socket, failures.clone()));
         let (state, tx) = DaemonState::new(resources, nodes, pools, store);
         state.runs.lock().await.insert("r".into(), run);
 
         // Busy and Stopping both decline the job. Only Stopping excludes the worker.
         for eligible in [true, false] {
             advance_queued(&state, &tx).await;
-            assert_eq!(online.load(Ordering::Relaxed), eligible);
+            assert_eq!(failures.load(Ordering::Relaxed) == 0, eligible);
             assert_eq!(state.runs.lock().await["r"].jobs["train"].state, JobState::Queued);
             assert_eq!(state.pools.lock().await[0].available_cpu, 1);
         }
 
-        online.store(true, Ordering::Relaxed); // simulate a fresh health check
+        failures.store(0, Ordering::Relaxed); // simulate a fresh health check
         advance_queued(&state, &tx).await;
         assert_eq!(state.pools.lock().await[0].available_cpu, 0);
         let job = state.runs.lock().await["r"].jobs["train"].clone();

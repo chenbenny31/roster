@@ -1,7 +1,7 @@
 //! Controller side: run executions on another node through its daemon's tunnel
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,21 +14,28 @@ use crate::ipc::protocol::{Request, Response};
 use crate::resource::pool::Allocation;
 use crate::workflow::model::JobInstance;
 
+/// Count even a second failure during a health check. Only a successful check may write zero.
+pub(crate) fn mark_offline(failures: &AtomicU64) {
+    let _ = failures.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        Some(n.checked_add(1).unwrap_or(1))
+    });
+}
+
 /// Sends worker operations to one node's daemon through the local end of its ssh tunnel
 /// a failed or timed-out request marks the node offline until the tunnel's health check passes
 pub struct RemoteExecutor {
     socket: PathBuf,
-    online: Arc<AtomicBool>, // shared with the node's tunnel task
+    failures: Arc<AtomicU64>, // zero while eligible, shared with the tunnel task
 }
 
 impl RemoteExecutor {
-    pub fn new(socket: PathBuf, online: Arc<AtomicBool>) -> Self {
-        Self { socket, online }
+    pub fn new(socket: PathBuf, failures: Arc<AtomicU64>) -> Self {
+        Self { socket, failures }
     }
 
     /// Connect to the tunnel; failing here means nothing was sent
     async fn connect(&self) -> Result<UnixStream, ExecutorError> {
-        if !self.online.load(Ordering::Relaxed) {
+        if self.failures.load(Ordering::Relaxed) != 0 {
             return Err(ExecutorError::Unreachable("node offline".into()));
         }
         UnixStream::connect(&self.socket).await.map_err(|error| self.lost(error.to_string()))
@@ -46,7 +53,7 @@ impl RemoteExecutor {
     }
 
     fn lost(&self, reason: String) -> ExecutorError {
-        self.online.store(false, Ordering::Relaxed);
+        mark_offline(&self.failures);
         ExecutorError::Unreachable(reason)
     }
 }
@@ -76,7 +83,7 @@ impl Executor for RemoteExecutor {
             Ok(Response::Launched { host_pid }) => host_pid,
             Ok(Response::Rejected { reason }) => return Err(ExecutorError::Rejected(reason)),
             Ok(Response::Stopping { .. }) => {
-                self.online.store(false, Ordering::Relaxed);
+                mark_offline(&self.failures);
                 return Err(ExecutorError::Stopping);
             }
             Ok(Response::Busy { reason }) => return Err(ExecutorError::Busy(reason)),

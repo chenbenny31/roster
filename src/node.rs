@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context};
@@ -15,7 +15,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout, Duration, Instant};
 
-use crate::executor::remote::RemoteExecutor;
+use crate::executor::remote::{mark_offline, RemoteExecutor};
 use crate::executor::shell::ShellExecutor;
 use crate::executor::Executor;
 use crate::ipc::client;
@@ -41,7 +41,7 @@ pub struct Node {
     pub ssh:      Option<String>,
     pub executor: Arc<dyn Executor>,
     pub socket:   Option<PathBuf>,    // local end of the tunnel, for requests other than jobs; None for this machine
-    online:       Arc<AtomicBool>,    // false while the tunnel or the node daemon is down
+    failures:     Arc<AtomicU64>,     // a fresh health check clears this count
     health:       Arc<Mutex<Health>>, // written by the tunnel task
 }
 
@@ -56,7 +56,7 @@ impl Node {
     }
 
     pub fn is_online(&self) -> bool {
-        self.online.load(Ordering::Relaxed)
+        self.failures.load(Ordering::Relaxed) == 0
     }
 
     pub async fn health(&self) -> Health {
@@ -93,7 +93,7 @@ impl fmt::Display for NodeState {
 }
 
 /// A node's state and when it began, for `node ls` and `info NODE`
-/// the scheduler reads `online` instead, which a failed request also clears at once
+/// A failed request can block new launches before the next health check.
 #[derive(Debug, Clone)]
 pub struct Health {
     pub state: NodeState,
@@ -226,7 +226,7 @@ pub async fn connect(configs: Vec<NodeConfig>, local: &SystemResources)
     let mut pools = Vec::new();
 
     for config in configs {
-        let online = Arc::new(AtomicBool::new(true));
+        let failures = Arc::new(AtomicU64::new(0));
         let health = Arc::new(Mutex::new(Health { state: NodeState::Online, since: Utc::now(), info: None }));
         let mut socket = None;
 
@@ -242,9 +242,9 @@ pub async fn connect(configs: Vec<NodeConfig>, local: &SystemResources)
                 let (child, info) = tunnel.open().await
                     .with_context(|| format!("node '{}'", config.name))?;
                 health.lock().await.info = Some(info.clone());
-                let executor = RemoteExecutor::new(tunnel.local.clone(), online.clone());
+                let executor = RemoteExecutor::new(tunnel.local.clone(), failures.clone());
                 socket = Some(tunnel.local.clone());
-                tokio::spawn(tunnel.supervise(child, online.clone(), health.clone()));
+                tokio::spawn(tunnel.supervise(child, failures.clone(), health.clone()));
                 (Arc::new(executor), info.resources)
             }
             (Some(_), None) => bail!("node '{}' has no socket, add it with `roster node add`", config.name),
@@ -253,7 +253,7 @@ pub async fn connect(configs: Vec<NodeConfig>, local: &SystemResources)
                        gpu_count = resources.gpus.len(), "node ready");
 
         pools.push(ResourcePool::new(resources));
-        nodes.push(Node { name: config.name, ssh: config.ssh, executor, socket, online, health });
+        nodes.push(Node { name: config.name, ssh: config.ssh, executor, socket, failures, health });
     }
     Ok((nodes, pools))
 }
@@ -310,9 +310,23 @@ impl Tunnel {
         }
     }
 
-    /// Where every event's state takes effect: the scheduler's flag, the health record, a log line on change
-    async fn set_state(&self, online: &AtomicBool, health: &Mutex<Health>, state: NodeState, info: Option<NodeInfo>) {
-        online.store(state.is_online(), Ordering::Relaxed);
+    /// One check at a time per tunnel. A failure during the check invalidates a successful reply.
+    async fn refresh(&self, failures: &AtomicU64, health: &Mutex<Health>) -> bool {
+        let before = failures.load(Ordering::Relaxed);
+        let (state, info) = self.check().await;
+        let online = state.is_online();
+        if online {
+            if failures.compare_exchange(before, 0, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+                return false;
+            }
+        } else {
+            mark_offline(failures);
+        }
+        self.set_state(health, state, info).await;
+        online
+    }
+
+    async fn set_state(&self, health: &Mutex<Health>, state: NodeState, info: Option<NodeInfo>) {
         let mut health = health.lock().await;
         if health.enter(state, info) {
             tracing::info!(node = %self.name, state = %health.state, "node state changed");
@@ -341,13 +355,14 @@ impl Tunnel {
     }
 
     /// Keep the tunnel up: check the node daemon every 2 s, restart ssh when it exits
-    async fn supervise(self, mut child: Child, online: Arc<AtomicBool>, health: Arc<Mutex<Health>>) {
+    async fn supervise(self, mut child: Child, failures: Arc<AtomicU64>, health: Arc<Mutex<Health>>) {
         let mut backoff = Duration::from_secs(1);
 
         loop {
             tokio::select! {
                 status = child.wait() => {
-                    self.set_state(&online, &health, ssh_exited(status), None).await;
+                    mark_offline(&failures);
+                    self.set_state(&health, ssh_exited(status), None).await;
                     sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                     match self.spawn() {
@@ -356,11 +371,9 @@ impl Tunnel {
                     }
                 }
                 _ = sleep(Duration::from_secs(2)) => {
-                    let (state, info) = self.check().await;
-                    if state.is_online() {
+                    if self.refresh(&failures, &health).await {
                         backoff = Duration::from_secs(1);
                     }
-                    self.set_state(&online, &health, state, info).await;
                 }
             }
         }
@@ -415,6 +428,40 @@ mod tests {
     fn failed_health_checks_do_not_claim_the_daemon_stopped() {
         assert_eq!(NodeState::DaemonDown.to_string(), "Unreachable (health check failed)");
         assert_eq!(NodeState::NoReply.to_string(), "Unreachable (no reply in 3 s)");
+    }
+
+    #[tokio::test]
+    async fn only_a_fresh_check_can_reopen_a_worker() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let local = PathBuf::from(format!("\0roster-info-{}", uuid::Uuid::new_v4()));
+        let listener = tokio::net::UnixListener::bind(&local).unwrap();
+        let tunnel = Tunnel { name: "a".into(), target: "a".into(), remote: "/r".into(), local };
+        let resources = SystemResources { cpu_cores: 1, memory_mb: 1024, gpus: vec![] };
+        let info = NodeInfo { version: env!("CARGO_PKG_VERSION").into(), pid: 7, socket: "/r".into(),
+                              running_jobs: 0, resources, gpu_health: vec![], jobs_survive_restart: false };
+        let reply = format!("{}\n", serde_json::to_string(&Response::Info(info)).unwrap());
+
+        for initial in [0, 1, u64::MAX] {
+            let failures = AtomicU64::new(initial);
+            let state = if initial == 0 { NodeState::Online } else { NodeState::NoReply };
+            let health = Mutex::new(Health { state, since: Utc::now(), info: None });
+            for stale in [true, false] {
+                let (accepted, ()) = tokio::join!(tunnel.refresh(&failures, &health), async {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&mut stream).read_line(&mut line).await.unwrap();
+                    assert!(matches!(serde_json::from_str::<Request>(&line).unwrap(), Request::Info));
+                    if stale {
+                        mark_offline(&failures);
+                    }
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                });
+                assert_eq!(accepted, !stale);
+                assert_eq!(failures.load(Ordering::Relaxed) == 0, !stale);
+                assert_eq!(health.lock().await.info.is_some(), !stale);
+            }
+        }
     }
 
     #[test]
