@@ -327,8 +327,82 @@ async fn status_pairs_placement_with_the_declared_job() {
     std::fs::remove_file(path).unwrap();
 }
 
-/// Dispatch a parsed request to appropriate handler
+#[cfg(test)]
+#[tokio::test]
+async fn shutdown_guards_submissions_and_launches_but_allows_status() {
+    use crate::resource::discovery::SystemResources;
+    use crate::resource::qualify::TestResult;
+
+    // Pause each operation at its first pool lock, while it must still hold admission.
+    async fn admitted(state: &Arc<DaemonState>, request: Request) -> Response {
+        let pools = state.pools.lock().await;
+        let (reply, ()) = tokio::join!(biased;
+            dispatch(request, state.clone()),
+            async {
+                assert!(state.accepting.try_write().is_err());
+                drop(pools);
+            },
+        );
+        reply
+    }
+
+    let path = std::env::temp_dir().join(format!("roster-stop-{}.db", uuid::Uuid::new_v4()));
+    let store = crate::store::RunStore::open(&path).await.unwrap();
+    let resources = SystemResources { cpu_cores: 1, memory_mb: 1024, gpus: vec![] };
+    let local = crate::node::NodeConfig { name: "local".into(), ssh: None, socket: None };
+    let (nodes, pools) = crate::node::connect(vec![local], &resources).await.unwrap();
+    let (state, _) = DaemonState::new(resources, nodes, pools, store);
+    let submit = || Request::Submit {
+        spec_yaml: "name: r\njobs:\n  - id: train\n    command: /dev/null/train\n".into(),
+    };
+    let Response::Submitted { run_id, .. } = admitted(&state, submit()).await else { panic!("expected submission") };
+    let job = state.runs.lock().await[&run_id].jobs["train"].spec.clone();
+    let launch = || Request::Launch { run_id: run_id.clone(), job: job.clone(), allocation: Default::default() };
+    // The missing program is rejected before a process can start.
+    assert!(matches!(admitted(&state, launch()).await, Response::Rejected { .. }));
+
+    *state.accepting.try_write().unwrap() = false;
+    for request in [launch(), Request::Info] {
+        assert!(matches!(dispatch(request, state.clone()).await,
+            Response::Stopping { pid } if pid == std::process::id()));
+    }
+    for request in [
+        submit(),
+        Request::Cancel { run_id: run_id.clone() },
+        Request::Kill { run_id, job_id: "train".into() },
+        Request::ClearGpu { node: None, gpu: 0 },
+        Request::GpuQualified { index: 0, result: TestResult::Unknown("skipped".into()) },
+    ] {
+        assert!(matches!(dispatch(request, state.clone()).await,
+            Response::Error { message } if message == "daemon is stopping"));
+    }
+    let Response::PsResult { runs } = dispatch(Request::Ps, state).await else { panic!("expected runs") };
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0].cancel_requested_at.is_none());
+    std::fs::remove_file(path).unwrap();
+}
+
+/// A socket accepted before shutdown may deliver its request after admission closes.
 async fn dispatch(request: Request, state: Arc<DaemonState>) -> Response {
+    // Keep status and logs available. New operations need admission by default.
+    if matches!(request,
+        Request::Ping | Request::Ps | Request::Status { .. } | Request::Logs { .. }
+        | Request::LogByUuid { .. } | Request::Nodes | Request::Poll { .. } | Request::LogTail { .. }
+    ) {
+        return handle_request(request, state).await;
+    }
+
+    let accepting = state.accepting.read().await;
+    if !*accepting {
+        return match request {
+            Request::Launch { .. } | Request::Info => Response::Stopping { pid: std::process::id() },
+            _ => Response::Error { message: "daemon is stopping".into() },
+        };
+    }
+    handle_request(request, state.clone()).await
+}
+
+async fn handle_request(request: Request, state: Arc<DaemonState>) -> Response {
     match request {
         Request::Ping => Response::Pong,
         Request::Submit { spec_yaml } => handle_submit(spec_yaml, state).await,

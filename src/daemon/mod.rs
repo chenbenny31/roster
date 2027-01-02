@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicU64;
 
 use tokio::net::UnixListener;
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
 use tokio::time::{timeout, Duration};
 
@@ -32,6 +32,7 @@ use crate::workflow::model::WorkflowRun;
 
 /// Shared daemon state, accessed behind Arch<DaemonState>
 pub struct DaemonState {
+    pub(crate) accepting: RwLock<bool>, // Hold a read guard for work, a write guard to decide shutdown.
     pub runs:        Mutex<HashMap<String, WorkflowRun>>, // run_id: WorkflowRun
     pub nodes:       Vec<Node>,                // nodes.yaml order = first-fit order
     pub pools:       Mutex<Vec<ResourcePool>>, // same index as nodes
@@ -53,6 +54,7 @@ impl DaemonState {
         let (sender, events) = spmc::channel(256);
         let gpu_monitor = GpuMonitor::open(&resources.gpus);
         let state = Arc::new(Self {
+            accepting: RwLock::new(true),
             runs:        Mutex::new(HashMap::new()),
             nodes,
             pools:       Mutex::new(pools),
