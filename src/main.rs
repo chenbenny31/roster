@@ -99,6 +99,17 @@ enum Command {
         #[arg(long, help = "also run DCGM's longer level 2 diagnostic where installed")]
         retest: bool,
     },
+    /// Queue a single command on one GPU, e.g. roster run -- python train.py
+    Run {
+        #[arg(long, help = "Run on CPU only", conflicts_with = "vram_mb")]
+        cpu: bool,
+        #[arg(long, help = "Minimum GPU capacity in MiB")]
+        vram_mb: Option<u64>,
+        #[arg(long, help = "Absolute directory on the worker (default: your current directory)")]
+        cwd: Option<PathBuf>,
+        #[arg(last = true, required = true, num_args = 1.., value_name = "COMMAND")]
+        command: Vec<String>,
+    },
     /// Submit a workflow YAML
     Submit {
         #[arg(help = "path to workflow YAML")]
@@ -225,12 +236,11 @@ async fn main() -> anyhow::Result<()> {
         Command::Submit { file } => {
             let spec_yaml = tokio::fs::read_to_string(&file).await
                 .map_err(|error| anyhow::anyhow!("failed to read {}: {}", file, error))?;
-            match client::send(Request::Submit { spec_yaml }).await? {
-                Response::Submitted { run_id, seq_id: Some(id) } => println!("Submitted run #{id}  {run_id}"),
-                Response::Submitted { run_id, seq_id: None } => println!("Submitted run {run_id}"),
-                Response::Error { message } => bail!("{}", message),
-                other => bail!("unexpected reply: {:?}", other),
-            }
+            submit(spec_yaml).await?;
+        },
+        Command::Run { cpu, vram_mb, cwd, command } => {
+            let cwd = match cwd { Some(path) => path, None => std::env::current_dir()? };
+            submit(single_job(&command, &cwd, cpu, vram_mb.unwrap_or(0))?).await?;
         },
         Command::Status { id } => {
             let uuid = id.as_deref().filter(|s| {
@@ -300,6 +310,37 @@ async fn main() -> anyhow::Result<()> {
         },
     }
 
+    Ok(())
+}
+
+/// Submit literal arguments through the same shell executor as YAML workflows.
+fn single_job(args: &[String], cwd: &Path, cpu: bool, vram_mb: u64) -> anyhow::Result<String> {
+    use roster::workflow::spec::{WorkflowSpec, JobSpec, ResourceSpec};
+
+    let program = args.first().filter(|s| !s.is_empty()).context("missing command")?;
+    if !cwd.is_absolute() {
+        bail!("--cwd must be an absolute path on the worker");
+    }
+    let dir = cwd.to_str().context("working directory must be UTF-8")?;
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let command = args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
+    let job = JobSpec {
+        id: "run".into(),
+        command: format!("cd {} && exec {command}", quote(dir)),
+        resources: ResourceSpec { gpu: u32::from(!cpu), vram_mb, ..Default::default() },
+        ..Default::default()
+    };
+    let name = Path::new(program).file_name().context("missing program name")?.to_string_lossy().into_owned();
+    Ok(serde_yaml::to_string(&WorkflowSpec { name, jobs: vec![job] })?)
+}
+
+async fn submit(spec_yaml: String) -> anyhow::Result<()> {
+    match client::send(Request::Submit { spec_yaml }).await? {
+        Response::Submitted { run_id, seq_id: Some(id) } => println!("Submitted run #{id}  {run_id}"),
+        Response::Submitted { run_id, seq_id: None } => println!("Submitted run {run_id}"),
+        Response::Error { message } => bail!("{}", message),
+        other => bail!("unexpected reply: {:?}", other),
+    }
     Ok(())
 }
 
@@ -943,6 +984,20 @@ fn print_node(status: &NodeStatus) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_job_keeps_each_argument_literal() {
+        let args = ["printf", "<%s>", "a b", "it's", "$HOME", "", "--flag"].map(String::from);
+        let yaml = single_job(&args, Path::new("/"), false, 8000).unwrap();
+        let spec = roster::workflow::spec::parse(&yaml).unwrap();
+        let job = &spec.jobs[0];
+        assert_eq!((job.resources.gpu, job.resources.vram_mb), (1, 8000));
+        let output = std::process::Command::new("sh").args(["-c", &job.command]).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"<a b><it's><$HOME><><--flag>");
+        assert!(single_job(&args, Path::new("."), true, 0).is_err());
+        assert!(Cli::try_parse_from(["roster", "run", "--cpu", "--vram-mb", "8", "--", "train"]).is_err());
+    }
 
     #[test]
     fn node_queries_and_edits_are_mutually_exclusive() {
