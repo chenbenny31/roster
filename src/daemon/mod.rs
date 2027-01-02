@@ -5,7 +5,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc; // atomic reference counting for shared ownership across threads
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::net::UnixListener;
 use tokio::signal::unix::{signal, SignalKind};
@@ -28,7 +28,8 @@ use crate::resource::pool::{Allocation, ResourcePool};
 use crate::scheduler;
 use crate::store::RunStore;
 use crate::worker::Worker;
-use crate::workflow::model::WorkflowRun;
+use crate::ipc::protocol::JobUpdate;
+use crate::workflow::model::{JobState, WorkflowRun};
 
 /// Shared daemon state, accessed behind Arch<DaemonState>
 pub struct DaemonState {
@@ -44,6 +45,7 @@ pub struct DaemonState {
     pub events:      SpmcSubscriber<JobEvent>, // Sync, Clone - IPC handlers call .subscribe()
     pub run_counter: AtomicU64, // fetch_add(1, Relaxed) at submit -> run_seq
     pub job_counter: AtomicU64, // fetch_add(n, Relaxed) at submit -> job_seq_start
+    pub stopping:    AtomicBool, // set when the daemon starts shutting down, so Subscribe streams end
 }
 
 impl DaemonState {
@@ -66,6 +68,7 @@ impl DaemonState {
             events,
             run_counter: AtomicU64::new(0),
             job_counter: AtomicU64::new(0),
+            stopping:    AtomicBool::new(false),
         });
         (state, sender)
     }
@@ -104,6 +107,37 @@ impl DaemonState {
             }
         }
         readings
+    }
+
+    /// The job an event of this daemon's ring is about: one of its own runs', or one another daemon placed here
+    pub async fn job_update(&self, event: &JobEvent) -> Option<JobUpdate> {
+        let state = event.state().as_str().to_string();
+        let own = self.runs.lock().await.values()
+            .find(|run| run.run_seq == event.run_seq)
+            .and_then(|run| run.jobs.values()
+                .find(|job| job.job_seq == event.job_seq)
+                .map(|job| (run.run_id.clone(), job.job_id.clone())));
+        if let Some((run_id, job_id)) = own {
+            return Some(JobUpdate { run_id, job_id, state });
+        }
+        let (run_id, job_id) = self.worker.name_of(event.job_seq).await?;
+        Some(JobUpdate { run_id, job_id, state })
+    }
+
+    /// Every job this daemon knows that hasn't ended: its own runs', and those other daemons placed here
+    pub async fn job_updates(&self) -> Vec<JobUpdate> {
+        let mut jobs: Vec<JobUpdate> = self.runs.lock().await.values()
+            .flat_map(|run| run.jobs.values()
+                .filter(|job| !job.state.is_terminal())
+                .map(move |job| JobUpdate {
+                    run_id: run.run_id.clone(),
+                    job_id: job.job_id.clone(),
+                    state:  job.state.as_str().into(),
+                }))
+            .collect();
+        jobs.extend(self.worker.running_jobs().await.into_iter()
+            .map(|(run_id, job_id)| JobUpdate { run_id, job_id, state: JobState::Running.as_str().into() }));
+        jobs
     }
 }
 
@@ -203,6 +237,8 @@ async fn listen(state: Arc<DaemonState>) -> anyhow::Result<()> {
             }
         }
     }
+
+    state.stopping.store(true, Ordering::Relaxed); // Subscribe streams end within 10 ms
 
     // drain in-flight conn with 5s timeout
     tracing::info!("draining in-flight connections");

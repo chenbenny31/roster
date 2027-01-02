@@ -271,6 +271,7 @@ async fn tick(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobEvent>) {
     cascade_skipped(state, event_sender).await;
     advance_queued(state, event_sender).await;
     advance_running(state, event_sender).await;
+    publish_placed_here(state, event_sender).await;
 }
 
 /// Persist a job's current state to SQLite and emit a JobEvent
@@ -709,6 +710,13 @@ async fn advance_running(state: &Arc<DaemonState>, event_sender: &SpmcSender<Job
     }
 
     flush_transitions(state, event_sender, &to_write).await;
+}
+
+/// Jobs another daemon placed here: their new states go in this daemon's ring like its own jobs' do
+async fn publish_placed_here(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobEvent>) {
+    for event in state.worker.changes(&state.run_counter, &state.job_counter).await {
+        event_sender.send(event);
+    }
 }
 
 // tests

@@ -41,6 +41,7 @@ pub enum Request {
     Nodes, // the nodes this daemon places jobs on, for `roster node ls` and `roster info NODE`
     ClearGpu { node: Option<String>, gpu: u32 }, // `roster gpu clear`; a named node gets it with node None
     GpuQualified { index: u32, result: TestResult }, // from `roster qualify` to its own daemon
+    Subscribe, // the connection becomes a stream of Snapshot, Events and Heartbeat until either side closes it
 
     // worker operations, sent by a controller through the node's tunnel
     // an execution is named by (run_id, job_id); one per job for now
@@ -65,6 +66,9 @@ pub enum Response {
     Nodes { nodes: Vec<NodeStatus> },
     GpuCleared,
     Recorded,
+    Snapshot  { jobs: Vec<JobUpdate>, info: NodeInfo }, // first on a Subscribe stream, and again after it fell a lap behind
+    Events    { jobs: Vec<JobUpdate> },                 // the jobs that changed in the last 10 ms
+    Heartbeat { info: NodeInfo },                       // every second: still here, with this machine's GPU readings
 
     Launched { host_pid: u32 },
     Rejected { reason: String },         // the node won't run this job; the controller tries another node
@@ -85,6 +89,15 @@ pub struct NodeInfo {
     pub resources:    SystemResources,
     #[serde(default)]
     pub gpu_health:   Vec<GpuHealth>, // live readings, empty without NVML
+}
+
+/// A job's state as the streaming daemon sees it, whichever daemon placed it; the one that placed it decides its
+/// final state and knows it by run_id
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct JobUpdate {
+    pub run_id: String,
+    pub job_id: String,
+    pub state:  String, // JobState::as_str
 }
 
 /// One node as this daemon sees it, printed by `roster node ls` and `roster info NODE`

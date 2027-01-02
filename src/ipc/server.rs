@@ -15,18 +15,21 @@ use crate::workflow::dag;
 use crate::workflow::model::{JobState, WorkflowRun};
 use crate::workflow::spec;
 
-/// Handle one connection: read one req, dispatch, write one res, close
+/// Handle one connection: read one req, dispatch, write one res, close; a Subscribe keeps it open as a stream
 pub async fn handle_connection(mut socket: UnixStream, state: Arc<DaemonState>) {
     let (read_half, write_half) = socket.split();
     let mut reader = BufReader::new(read_half);
     let mut writer = BufWriter::new(write_half);
 
     let response = match read_request(&mut reader).await {
+        Ok(Request::Subscribe) => return stream(&mut writer, state).await,
         Ok(request) => dispatch(request, state).await,
         Err(message) => Response::Error { message },
     };
 
-    write_response(&mut writer, response).await;
+    if let Err(error) = write_response(&mut writer, response).await {
+        tracing::error!(?error, "write failed");
+    }
 }
 
 /// Read one \n-sep JSON line with 5sec timeout
@@ -47,19 +50,56 @@ where
 }
 
 /// Write one \n-sep JSON response and flush
-async fn write_response<W>(writer: &mut BufWriter<W>, response: Response)
+async fn write_response<W>(writer: &mut BufWriter<W>, response: Response) -> std::io::Result<()>
 where
     W: AsyncWriteExt + Unpin,
 {
-    let Ok(mut line) = serde_json::to_string(&response) else { return };
+    let mut line = serde_json::to_string(&response).map_err(std::io::Error::other)?;
     line.push('\n');
+    writer.write_all(line.as_bytes()).await?;
+    writer.flush().await
+}
 
-    if let Err(error) = writer.write_all(line.as_bytes()).await {
-        tracing::error!(?error, "write failed");
+/// A Subscribe: a snapshot of this daemon's jobs and readings, then the jobs that changed every 10 ms and the
+/// readings every second, until the subscriber leaves or the daemon stops; one that falls a lap behind gets a
+/// new snapshot instead of the events it missed
+async fn stream<W>(writer: &mut BufWriter<W>, state: Arc<DaemonState>)
+where
+    W: AsyncWriteExt + Unpin,
+{
+    let mut receiver = state.events.subscribe(); // before the snapshot, so nothing between them is lost
+    let mut laps = receiver.lap_count();
+    let mut batch = tokio::time::interval(Duration::from_millis(10));
+    let mut heartbeat = tokio::time::Instant::now();
+    let snapshot = Response::Snapshot { jobs: state.job_updates().await, info: node_info(&state).await };
+    if write_response(writer, snapshot).await.is_err() {
         return;
     }
-    if let Err(error) = writer.flush().await {
-        tracing::error!(?error, "flush failed");
+    loop {
+        batch.tick().await;
+        if state.stopping.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut jobs = Vec::new();
+        while let Some(event) = receiver.try_recv() {
+            jobs.extend(state.job_update(&event).await);
+        }
+        let mut messages = Vec::new();
+        if receiver.lap_count() != laps {
+            laps = receiver.lap_count();
+            messages.push(Response::Snapshot { jobs: state.job_updates().await, info: node_info(&state).await });
+        } else if !jobs.is_empty() {
+            messages.push(Response::Events { jobs });
+        }
+        if heartbeat.elapsed() >= Duration::from_secs(1) {
+            heartbeat = tokio::time::Instant::now();
+            messages.push(Response::Heartbeat { info: node_info(&state).await });
+        }
+        for message in messages {
+            if write_response(writer, message).await.is_err() {
+                return; // the subscriber left
+            }
+        }
     }
 }
 
@@ -132,14 +172,15 @@ async fn handle_logs(state: &DaemonState, target: anyhow::Result<(String, String
     }
 }
 
-async fn handle_info(state: Arc<DaemonState>) -> Response {
+/// This machine's daemon: version, jobs, resources and live GPU readings
+async fn node_info(state: &DaemonState) -> NodeInfo {
     let controlled = state.runs.lock().await
         .values()
         .flat_map(|run| run.jobs.values())
         .filter(|job| job.state == JobState::Running)
         .count();
 
-    Response::Info(NodeInfo {
+    NodeInfo {
         version:      env!("CARGO_PKG_VERSION").into(),
         pid:          std::process::id(),
         socket:       socket_path().display().to_string(),
@@ -147,7 +188,11 @@ async fn handle_info(state: Arc<DaemonState>) -> Response {
         jobs_survive_restart: crate::executor::shell::scopes_available(),
         resources:    state.resources.clone(),
         gpu_health:   state.gpu_readings().await,
-    })
+    }
+}
+
+async fn handle_info(state: Arc<DaemonState>) -> Response {
+    Response::Info(node_info(&state).await)
 }
 
 /// The nodes this daemon places jobs on: each tunnel's last health check, the jobs placed there, free resources
@@ -482,5 +527,50 @@ async fn handle_request(request: Request, state: Arc<DaemonState>) -> Response {
         Request::Kill { run_id, job_id } => state.worker.kill(run_id, job_id).await,
         Request::LogTail { run_id, job_id, bytes } => state.worker.tail(run_id, job_id, bytes).await,
         Request::Cancel { run_id } => handle_cancel(state, run_id).await,
+        Request::Subscribe => Response::Error { message: "a Subscribe is answered with a stream".into() },
+    }
+}
+
+// tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::Lines; // AsyncBufReadExt comes from super
+    use tokio::net::unix::OwnedReadHalf;
+    use crate::event::JobEvent;
+    use crate::resource::discovery::SystemResources;
+    use crate::store::RunStore;
+
+    async fn next(lines: &mut Lines<BufReader<OwnedReadHalf>>) -> Response {
+        let line = timeout(Duration::from_secs(3), lines.next_line()).await.unwrap().unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_gets_a_snapshot_then_named_events_and_heartbeats_until_the_daemon_stops() {
+        let path = std::env::temp_dir().join(format!("roster-stream-{}.db", uuid::Uuid::new_v4()));
+        let store = RunStore::open(&path).await.unwrap();
+        let resources = SystemResources { cpu_cores: 1, memory_mb: 64, gpus: vec![] };
+        let (state, sender) = DaemonState::new(resources, vec![], vec![], store);
+        let spec = spec::parse("name: t\njobs:\n  - id: train\n    command: 'true'\n").unwrap();
+        state.runs.lock().await.insert("run-1".into(), WorkflowRun::new("run-1".into(), 3, spec, 9));
+
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(handle_connection(server, state.clone()));
+        let (read_half, mut write_half) = client.into_split();
+        write_half.write_all(b"{\"type\":\"Subscribe\"}\n").await.unwrap();
+        let mut lines = BufReader::new(read_half).lines();
+
+        let Response::Snapshot { jobs, .. } = next(&mut lines).await else { panic!("no snapshot first") };
+        assert_eq!((jobs.len(), jobs[0].state.as_str()), (1, "Pending"));
+        sender.send(JobEvent::new(3, 9, JobState::Running, 0));
+        let Response::Events { jobs } = next(&mut lines).await else { panic!("no events") };
+        assert_eq!((jobs[0].run_id.as_str(), jobs[0].job_id.as_str(), jobs[0].state.as_str()), ("run-1", "train", "Running"));
+        assert!(matches!(next(&mut lines).await, Response::Heartbeat { .. }));
+
+        state.stopping.store(true, Ordering::Relaxed);
+        let end = timeout(Duration::from_secs(1), lines.next_line()).await.unwrap().unwrap();
+        assert!(end.is_none()); // the stream ends when the daemon stops
     }
 }
