@@ -64,18 +64,26 @@ enum Command {
         #[arg(long, help = "disable anyway; running jobs keep running untracked")]
         force: bool,
     },
-    /// Show this machine's daemon, or one of its nodes: state, running jobs, free resources
+    // Kept for existing clients, including the SSH setup in node::add.
+    #[command(hide = true)]
     Info {
-        #[arg(help = "node name, see `roster node ls`")]
+        #[arg(help = "node name, see `roster node`")]
         node: Option<String>,
         #[arg(long, help = "print JSON; for this machine, as read by `node add`")]
         json: bool,
     },
-    /// Manage the nodes this daemon places jobs on
+    /// List nodes or inspect one node
+    #[command(args_conflicts_with_subcommands = true)]
     Node {
+        #[arg(help = "node name, use `-- NAME` if it matches a subcommand")]
+        name: Option<String>,
+        #[arg(long, help = "print node status as JSON")]
+        json: bool,
         #[command(subcommand)]
-        command: NodeCommand,
+        command: Option<NodeCommand>,
     },
+    /// Stream job changes here or over an existing worker tunnel
+    Watch { node: Option<String> },
     /// Manage GPUs on a node
     Gpu {
         #[command(subcommand)]
@@ -128,7 +136,7 @@ enum NodeCommand {
         #[arg(long, help = "node name, defaults to the ssh destination")]
         name: Option<String>,
     },
-    /// List nodes in first-fit order with their state
+    #[command(hide = true)]
     Ls,
     /// Remove a node; takes effect on `roster restart`
     Rm {
@@ -141,7 +149,7 @@ enum NodeCommand {
 enum GpuCommand {
     /// Put a quarantined GPU back in service
     Clear {
-        #[arg(help = "node name, see `roster node ls`; `local` for this machine")]
+        #[arg(help = "node name, see `roster node`; `local` for this machine")]
         node: String,
         #[arg(help = "GPU index on that node")]
         gpu: u32,
@@ -185,21 +193,23 @@ async fn main() -> anyhow::Result<()> {
                 print_info(&info);
             }
         },
-        Command::Info { node: Some(name), json } => {
+        Command::Info { node: Some(name), json }
+        | Command::Node { name: Some(name), json, .. } => {
             let status = node_statuses().await?.into_iter().find(|status| status.name == name)
-                .with_context(|| format!("no node '{}' in this daemon, see `roster node ls`", name))?;
+                .with_context(|| format!("no node '{}' in this daemon, see `roster node`", name))?;
             if json {
                 println!("{}", serde_json::to_string(&status)?);
             } else {
                 print_node(&status);
             }
         },
-        Command::Node { command: NodeCommand::Add { target, name } } => {
+        Command::Node { command: Some(NodeCommand::Add { target, name }), .. } => {
             let info = node::add(&nodes_path(), &target, name).await?;
             println!("added {}: {} cores, {} MB, {} GPUs; run `roster restart` to use it",
                      target, info.resources.cpu_cores, info.resources.memory_mb, info.resources.gpus.len());
         },
-        Command::Node { command: NodeCommand::Ls } => list_nodes().await?,
+        Command::Node { command: None | Some(NodeCommand::Ls), json, .. } => list_nodes(json).await?,
+        Command::Watch { node } => watch(node).await?,
         Command::Qualify { index, uuid, retest } => roster::resource::qualify::run(index, uuid, retest).await?,
         Command::Gpu { command: GpuCommand::Clear { node, gpu } } => {
             match client::send(Request::ClearGpu { node: Some(node.clone()), gpu }).await? {
@@ -208,7 +218,7 @@ async fn main() -> anyhow::Result<()> {
                 other => bail!("unexpected reply: {:?}", other),
             }
         },
-        Command::Node { command: NodeCommand::Rm { name } } => {
+        Command::Node { command: Some(NodeCommand::Rm { name }), .. } => {
             node::remove(&nodes_path(), &name)?;
             println!("removed {}; run `roster restart` to apply", name);
         },
@@ -850,8 +860,49 @@ async fn node_statuses() -> anyhow::Result<Vec<NodeStatus>> {
     }
 }
 
+async fn watch(node: Option<String>) -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let mut path = socket_path();
+    if let Some(name) = node {
+        let target = node_statuses().await?.into_iter().find(|n| n.name == name)
+            .with_context(|| format!("unknown node '{name}'"))?;
+        if target.ssh.is_some() {
+            path = roster::paths::node_socket_path(&name);
+        }
+    }
+    let mut stream = UnixStream::connect(path).await?;
+    let request = serde_json::to_string(&Request::Subscribe)?;
+    stream.write_all(format!("{request}\n").as_bytes()).await?;
+    let mut lines = BufReader::new(stream).lines();
+    let width = stdout_columns().map_or(16, |cols| cols.saturating_sub(72).clamp(4, 24));
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await
+            .context("no heartbeat for 5 seconds")??.context("watch disconnected")?;
+        let jobs = match serde_json::from_str::<Response>(&line)? {
+            Response::Snapshot { jobs, info } => {
+                print_info(&info);
+                println!("OBSERVED             STATE        {:<width$}  RUN UUID", "JOB");
+                jobs
+            }
+            Response::Events { jobs } => jobs,
+            Response::Heartbeat { .. } => continue,
+            Response::Error { message } => bail!("{message}"),
+            _ => bail!("unexpected watch reply"),
+        };
+        for job in jobs {
+            println!("{}  {:<11}  {}  {}", Local::now().format("%Y-%m-%d %H:%M:%S"),
+                     status_cell(&job.state), column(&status_cell(&job.job_id), width), status_cell(&job.run_id));
+        }
+    }
+}
+
 /// The daemon's nodes with their state; without a daemon, what nodes.yaml lists
-async fn list_nodes() -> anyhow::Result<()> {
+async fn list_nodes(json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(&node_statuses().await?)?);
+        return Ok(());
+    }
     if daemon_info().await?.is_none() {
         for config in node::load(&nodes_path())? {
             println!("{:<12} {:<20} daemon not running", config.name, config.ssh.as_deref().unwrap_or("-"));
@@ -892,6 +943,21 @@ fn print_node(status: &NodeStatus) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_queries_and_edits_are_mutually_exclusive() {
+        for args in [vec!["roster", "watch"], vec!["roster", "watch", "gpu-a"]] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
+        let all = Cli::try_parse_from(["roster", "node"]).unwrap();
+        assert!(matches!(all.command, Command::Node { name: None, command: None, .. }));
+        let one = Cli::try_parse_from(["roster", "node", "--", "rm"]).unwrap();
+        assert!(matches!(one.command, Command::Node { name: Some(n), command: None, .. } if n == "rm"));
+        for action in ["add", "rm"] {
+            assert!(Cli::try_parse_from(["roster", "node", action, "gpu-a"]).is_ok());
+            assert!(Cli::try_parse_from(["roster", "node", "gpu-a", action, "gpu-b"]).is_err());
+        }
+    }
 
     #[test]
     fn columns_count_cells_and_keep_graphemes_whole() {
