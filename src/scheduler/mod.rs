@@ -398,6 +398,18 @@ async fn cascade_skipped(state: &Arc<DaemonState>, event_sender: &SpmcSender<Job
     flush_transitions(state, event_sender, &to_write).await;
 }
 
+/// Submission order across runs, declaration order within each workflow.
+fn queued_jobs<'a>(runs: impl Iterator<Item = &'a WorkflowRun>) -> Vec<(&'a str, &'a JobInstance)> {
+    let mut queued = Vec::new();
+    for run in runs.filter(|run| run.cancel_saves == 0) {
+        for job in run.jobs.values().filter(|job| job.can_launch()) {
+            queued.push((run.run_id.as_str(), job));
+        }
+    }
+    queued.sort_unstable_by_key(|(_, job)| job.job_seq);
+    queued
+}
+
 /// Queued -> Running: reserve resource and launch admitted jobs
 async fn advance_queued(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobEvent>) {
     // phase 1: reserve under lock, collect launch tasks
@@ -411,30 +423,22 @@ async fn advance_queued(state: &Arc<DaemonState>, event_sender: &SpmcSender<JobE
 
     {
         let runs = state.runs.lock().await;
+        let queued = queued_jobs(runs.values());
         let mut pools = state.pools.lock().await;
         let online: Vec<bool> = state.nodes.iter().map(|node| node.is_online()).collect();
 
-        for run in runs.values() {
-            if run.cancel_saves > 0 {
-                continue;
-            }
-            for job in run.jobs.values() {
-                // Recheck with claim_launch after releasing the locks.
-                if !job.can_launch() {
-                    continue;
-                }
-                let usable: Vec<bool> = online.iter().enumerate()
-                    .map(|(node, &up)| up && !job.rejected_by(node))
-                    .collect();
-                // one member per job until coordinated jobs add a member count
-                let holder = Holder::new(&run.run_id, &job.job_id);
-                if let Some(placement) = place(&mut pools, &usable, &holder, std::slice::from_ref(&job.spec.resources)) {
-                    tasks.push(AdmitTask {
-                        run_id: run.run_id.clone(),
-                        job_instance: job.clone(),
-                        placement,
-                    });
-                }
+        for (run_id, job) in queued {
+            let usable: Vec<bool> = online.iter().enumerate()
+                .map(|(node, &up)| up && !job.rejected_by(node))
+                .collect();
+            // one member per job until coordinated jobs add a member count
+            let holder = Holder::new(run_id, &job.job_id);
+            if let Some(placement) = place(&mut pools, &usable, &holder, std::slice::from_ref(&job.spec.resources)) {
+                tasks.push(AdmitTask {
+                    run_id: run_id.to_owned(),
+                    job_instance: job.clone(),
+                    placement,
+                });
             }
         }
     } // both locks released
@@ -793,6 +797,29 @@ mod tests {
         assert_eq!(exit_reason(1, Some(marked)),
                    "exit 1: File \"<string>\", line 1, in <module> | import torch | ModuleNotFoundError: No module named 'torch'");
         assert_eq!(exit_reason(137, None), "exit 137");
+    }
+
+    #[test]
+    fn queued_jobs_follow_submission_order_and_skip_cancellations() {
+        let queued_run = |id: &str, seq| {
+            let spec = crate::workflow::spec::parse(
+                "name: r\njobs: [{id: train, command: 'true'}, {id: eval, command: 'true'}]"
+            ).unwrap();
+            let mut run = WorkflowRun::new(id.into(), seq, spec, 2 * seq);
+            for job in run.jobs.values_mut() {
+                job.state = JobState::Queued;
+            }
+            run
+        };
+        let first = queued_run("z", 0);
+        let mut saving = queued_run("m", 1);
+        let mut last = queued_run("a", 2);
+        saving.cancel_saves = 1;
+        last.jobs.get_mut("train").unwrap().cancelling = true;
+
+        let queued = queued_jobs([&last, &saving, &first].into_iter());
+        let order: Vec<_> = queued.iter().map(|(id, job)| (*id, job.job_id.as_str())).collect();
+        assert_eq!(order, [("z", "train"), ("z", "eval"), ("a", "eval")]);
     }
 
     #[test]
